@@ -210,6 +210,14 @@ input,select,textarea{font-family:inherit;font-size:14px;color:var(--text)}
 .btn.danger{color:var(--danger);border-color:#f0c4c4}
 .btn.danger:hover{background:#fef1f1;border-color:var(--danger)}
 
+/* ---------- 导入去向选择 ---------- */
+#imp-mask{position:fixed;inset:0;background:rgba(15,18,25,.45);display:none;align-items:center;justify-content:center;z-index:100;padding:20px}
+#imp-mask.show{display:flex}
+#imp-box{width:460px;max-width:100%;background:#fff;border-radius:14px;padding:22px 24px;box-shadow:0 12px 40px rgba(0,0,0,.18)}
+#imp-box h3{font-size:16px;margin-bottom:10px}
+#imp-box .imp-info{font-size:13px;color:var(--text2);margin-bottom:16px;line-height:1.7;word-break:break-all}
+#imp-actions{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
+
 /* ---------- 图片灯箱 ---------- */
 #lightbox{position:fixed;inset:0;background:rgba(10,12,16,.82);display:none;align-items:center;justify-content:center;z-index:200;cursor:zoom-out}
 #lightbox.show{display:flex}
@@ -318,6 +326,9 @@ input,select,textarea{font-family:inherit;font-size:14px;color:var(--text)}
           <button class="icon-btn" id="btn-export" title="导出当前对话（Markdown 文件）">
             <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 1.5v9M4.5 7.5L8 11l3.5-3.5M2.5 13.5h11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
+          <button class="icon-btn" id="btn-export-json" title="导出当前对话（JSON 文件）">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 1.5v6M4.5 4.5L8 8l3.5-3.5M2.5 13.5h11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><text x="2.4" y="13" font-size="6" fill="currentColor" font-family="monospace">{}</text></svg>
+          </button>
         </div>
       </div>
       <div id="top-controls">
@@ -377,7 +388,7 @@ input,select,textarea{font-family:inherit;font-size:14px;color:var(--text)}
     </div>
     <div id="modal-actions">
       <div class="left">
-        <button class="btn" id="btn-import" title="从之前导出的 JSON 文件导入对话（合并到现有列表，重复对话自动跳过）">导入对话数据</button>
+        <button class="btn" id="btn-import" title="导入对话数据（支持本应用导出的 .md 或 .json 文件）">导入对话数据</button>
         <button class="btn" id="btn-export-all" title="将全部对话导出为一个 JSON 文件（不包含 API 密钥）">导出全部对话</button>
         <button class="btn danger" id="btn-wipe">清空所有对话记录</button>
       </div>
@@ -391,8 +402,19 @@ input,select,textarea{font-family:inherit;font-size:14px;color:var(--text)}
 
 <div id="lightbox"><img id="lightbox-img" alt=""></div>
 <div id="toast-wrap"></div>
+<div id="imp-mask">
+  <div id="imp-box">
+    <h3>导入 Markdown 对话</h3>
+    <div class="imp-info" id="imp-info"></div>
+    <div id="imp-actions">
+      <button class="btn" id="btn-imp-cancel">取消</button>
+      <button class="btn" id="btn-imp-append">追加到当前会话</button>
+      <button class="btn primary" id="btn-imp-new">导入为新会话</button>
+    </div>
+  </div>
+</div>
 <input type="file" id="file-input" accept="image/*,.txt,.md,.markdown,.cpp,.c,.h,.hpp,.cc,.js,.mjs,.ts,.jsx,.tsx,.py,.java,.kt,.json,.csv,.tsv,.html,.htm,.css,.xml,.yml,.yaml,.ini,.cfg,.log,.sh,.bat,.ps1,.sql,.go,.rs,.php,.rb,.lua,.toml,.vue,.r,.tex,.ipynb" multiple hidden>
-<input type="file" id="import-input" accept=".json,application/json" hidden>
+<input type="file" id="import-input" accept=".json,application/json,.md,.markdown,text/markdown" hidden>
 
 <script>
 'use strict';
@@ -539,21 +561,61 @@ function fileStamp(){
 function safeFileName(s){
   return (s || '对话').replace(/[\\/:*?"<>|\r\n]+/g, '_').slice(0, 40);
 }
+// 消息属性注释行（MD 元数据）：所有值 JSON 序列化，保证无损往返
+function mdAttrLine(obj){
+  var parts = [];
+  for (var k in obj){
+    if (obj[k] === undefined || obj[k] === null || obj[k] === '') continue;
+    parts.push(k + '=' + JSON.stringify(obj[k]));
+  }
+  return parts.length ? '<!-- ' + parts.join(' ') + ' -->' : '';
+}
+function parseMdAttr(line){
+  var m = /^<!--\s*(.*?)\s*-->$/.exec(String(line).trim());
+  if (!m) return null;
+  var out = {};
+  var re = /(\w+)=("(?:\\.|[^"])*"|[^\s]+)/g, mm;
+  while ((mm = re.exec(m[1]))){
+    try { out[mm[1]] = JSON.parse(mm[2]); } catch(e){ out[mm[1]] = mm[2]; }
+  }
+  return out;
+}
+// 结构化 Markdown 导出：frontmatter 元数据 + 角色标题 + 属性注释 + 正文（兼容本应用导入器无损还原）
 function convToMarkdown(c){
   var lines = [];
+  lines.push('---');
+  lines.push('app: deepseek-local-chat');
+  lines.push('version: 1');
+  lines.push('kind: conversation');
+  lines.push('title: ' + (c.title || '新对话'));
+  if (c.createdAt) lines.push('createdAt: ' + c.createdAt);
+  lines.push('exportedAt: ' + new Date().toISOString());
+  lines.push('---');
+  lines.push('');
   lines.push('# ' + (c.title || '新对话'));
   lines.push('');
   lines.push('> 导出时间：' + nowDateStr() + ' · 共 ' + c.messages.length + ' 条消息');
   lines.push('');
+  lines.push('---');
+  lines.push('');
   for (var i=0;i<c.messages.length;i++){
     var m = c.messages[i];
     if (m.role === 'user'){
-      lines.push('## 我');
+      var ua = { t: m.time };
+      if (m.files && m.files.length) ua.files = m.files.map(function(f){ return f.name; });
+      if (m.images && m.images.length) ua.images = m.images.length;
+      lines.push('## User');
+      lines.push(mdAttrLine(ua));
       if (m.content) lines.push(m.content);
       if (m.images && m.images.length) lines.push('*（含 ' + m.images.length + ' 张图片，图片未包含在导出文件中）*');
       if (m.files && m.files.length) lines.push('*（含 ' + m.files.length + ' 个文件：' + m.files.map(function(f){ return f.name; }).join('、') + '，文件内容未包含在导出文件中）*');
     } else {
-      lines.push('## DeepSeek');
+      var aa = { t: m.time, m: m.model };
+      if (m.effort) aa.thinking = m.effort;
+      if (m.super) aa.super = (m.super.effort || 'high');
+      else aa.search = m.search ? 'on' : 'off';
+      lines.push('## Assistant');
+      lines.push(mdAttrLine(aa));
       if (m.reasoning){
         lines.push('');
         lines.push('**思考过程：**');
@@ -582,6 +644,19 @@ function exportCurrentConv(){
   downloadFile(safeFileName(c.title) + '_' + fileStamp() + '.md', '\ufeff' + md, 'text/markdown;charset=utf-8');
   toast('已导出当前对话（Markdown）');
 }
+function exportCurrentConvJson(){
+  var c = currentConv();
+  if (!c || !c.messages.length){ toast('当前对话没有内容，无法导出'); return; }
+  var data = {
+    app: 'deepseek-local-chat',
+    version: 1,
+    kind: 'single',
+    exportedAt: new Date().toISOString(),
+    conversation: c
+  };
+  downloadFile(safeFileName(c.title) + '_' + fileStamp() + '.json', JSON.stringify(data, null, 2), 'application/json;charset=utf-8');
+  toast('已导出当前对话（JSON）');
+}
 function exportAll(){
   if (!convs.length){ toast('没有可导出的对话'); return; }
   var data = {
@@ -599,7 +674,8 @@ function importConvsFromJSON(text){
   var arr;
   if (Array.isArray(data)) arr = data;
   else if (data && Array.isArray(data.conversations)) arr = data.conversations;
-  else return { error: '未找到对话数据（缺少 conversations 数组）' };
+  else if (data && data.conversation && typeof data.conversation === 'object') arr = [data.conversation];
+  else return { error: '未找到对话数据（缺少 conversations 数组或 conversation 对象）' };
   var existing = {};
   for (var i=0;i<convs.length;i++) existing[convs[i].id] = true;
   var imported = 0, skipped = 0;
@@ -615,6 +691,7 @@ function importConvsFromJSON(text){
       var m = c.messages[k];
       if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
       var nm = { id: (typeof m.id === 'string' && m.id) ? m.id : uid(), role: m.role, content: typeof m.content === 'string' ? m.content : '' };
+      if (typeof m.time === 'number' && m.time) nm.time = m.time;
       if (m.role === 'user' && Array.isArray(m.images)){
         nm.images = m.images.filter(function(x){ return typeof x === 'string' && x.indexOf('data:image/') === 0; });
       }
@@ -629,6 +706,21 @@ function importConvsFromJSON(text){
         if (typeof m.error === 'string' && m.error) nm.error = m.error;
         if (m.usage && typeof m.usage === 'object') nm.usage = m.usage;
         if (typeof m.model === 'string' && m.model) nm.model = m.model;
+        if (typeof m.effort === 'string' && m.effort) nm.effort = m.effort;
+        if (typeof m.search === 'boolean') nm.search = m.search;
+        if (m.super && typeof m.super === 'object' && typeof m.super.stages === 'object'){
+          nm.kind = 'super';
+          nm.super = {
+            stages: Array.isArray(m.super.stages) ? m.super.stages : [],
+            artifacts: (m.super.artifacts && typeof m.super.artifacts === 'object') ? m.super.artifacts : {},
+            flow: (m.super.flow && Array.isArray(m.super.flow.nodes)) ? { nodes: m.super.flow.nodes } : { nodes: [] },
+            planTitle: (typeof m.super.planTitle === 'string') ? m.super.planTitle : '',
+            taskText: (typeof m.super.taskText === 'string') ? m.super.taskText : '',
+            effort: (typeof m.super.effort === 'string') ? m.super.effort : '',
+            totalMs: (typeof m.super.totalMs === 'number') ? m.super.totalMs : 0,
+            startedAt: (typeof m.super.startedAt === 'number') ? m.super.startedAt : 0
+          };
+        }
         nm.status = 'done';
       }
       if (!nm.content && !(nm.images && nm.images.length) && !(nm.files && nm.files.length) && !nm.reasoning) continue;
@@ -647,20 +739,205 @@ function importConvsFromJSON(text){
   for (var x=0;x<valid.length;x++) convs.push(valid[x]);
   return { imported: imported, skipped: skipped };
 }
+/* ---------- Markdown 导入解析 ---------- */
+// 解析 assistant 消息正文中的「思考过程」引用块与「参考来源」列表（兼容旧版导出格式）
+function extractMdReasoningSources(msg){
+  var content = msg.content || '';
+  var rmIdx = content.indexOf('**思考过程：**');
+  if (rmIdx >= 0){
+    var rest = content.slice(0, rmIdx);
+    var tail = content.slice(rmIdx);
+    var tLines = tail.split('\n');
+    var reas = [], j = 1, started = false;
+    while (j < tLines.length){
+      var l = tLines[j];
+      var q = /^\s*>\s?/.exec(l);
+      if (q){ reas.push(l.slice(q[0].length)); started = true; j++; continue; }
+      if (!started && l.trim() === ''){ j++; continue; }
+      break;
+    }
+    if (reas.length){
+      msg.reasoning = reas.join('\n').replace(/\s+$/, '');
+      content = rest + tLines.slice(j).join('\n');
+    }
+  }
+  var si = content.indexOf('**参考来源：**');
+  if (si >= 0){
+    var before = content.slice(0, si);
+    var srcPart = content.slice(si);
+    var re2 = /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, mm2, srcs = [];
+    while ((mm2 = re2.exec(srcPart))) srcs.push({ title: mm2[1], url: mm2[2] });
+    if (srcs.length){ msg.sources = srcs.slice(0, 10); content = before; }
+  }
+  msg.content = content.replace(/^\n+/, '').replace(/\s+$/, '');
+}
+// 把解析出的中间消息转换为应用消息结构
+function normalizeMdMessage(raw){
+  var nm = { id: uid(), role: raw.role, content: raw.content || '', time: (typeof raw.time === 'number' && raw.time) ? raw.time : Date.now() };
+  if (raw.role === 'user'){
+    // 剥离导出时附加的图片/文件说明行（信息已由 files/imagesCount 还原）
+    nm.content = nm.content.split('\n').filter(function(l){
+      return !/^\*（含 \d+ 张图片，图片未包含在导出文件中）\*$/.test(l.trim())
+        && !/^\*（含 \d+ 个文件：[^*]*，文件内容未包含在导出文件中）\*$/.test(l.trim());
+    }).join('\n').replace(/^\n+/, '').replace(/\s+$/, '');
+    nm.images = [];
+    if (Array.isArray(raw.files) && raw.files.length){
+      nm.files = raw.files.slice(0, 4).map(function(nm2){ return { name: String(nm2).slice(0, 120), size: 0, content: '' }; });
+    }
+  } else {
+    if (raw.reasoning) nm.reasoning = raw.reasoning;
+    if (Array.isArray(raw.sources) && raw.sources.length) nm.sources = raw.sources;
+    if (raw.model) nm.model = raw.model;
+    if (raw.effort) nm.effort = raw.effort;
+    if (typeof raw.search === 'boolean') nm.search = raw.search;
+    if (raw.superFlag){
+      nm.kind = 'super';
+      nm.super = { stages: [], artifacts: {}, flow: { nodes: [] }, effort: raw.superFlag };
+    }
+    nm.status = 'done';
+  }
+  return nm;
+}
+// 解析结构化/宽松 Markdown 为对话对象；无法解析返回 null
+function parseMarkdownConversation(text){
+  text = String(text == null ? '' : text).replace(/^\uFEFF/, '');
+  if (!text.trim()) return null;
+  var title = '', createdAt = null;
+  var body = text;
+  var fm = /^---\s*\r?\n([\s\S]*?)\r?\n---\s*(?:\r?\n|$)/.exec(text);
+  if (fm){
+    body = text.slice(fm[0].length);
+    var fmLines = fm[1].split(/\r?\n/);
+    for (var fi = 0; fi < fmLines.length; fi++){
+      var kv = /^(\w+):\s*(.*)$/.exec(fmLines[fi].trim());
+      if (!kv) continue;
+      if (kv[1] === 'title' && kv[2]) title = kv[2].trim().slice(0, 60);
+      else if (kv[1] === 'createdAt' && /^\d+$/.test(kv[2].trim())) createdAt = parseInt(kv[2].trim(), 10);
+    }
+  }
+  var msgs = [];
+  var lines = body.split(/\r?\n/);
+  var i = 0, inFence = false, cur = null;
+  if (fm){
+    // 结构化文件：跳过正文头部元信息（标题行/导出时间/分隔线），直到第一个角色标题
+    while (i < lines.length){
+      if (/^##\s+\S/.test(lines[i])) break;
+      i++;
+    }
+  }
+  function pushCur(){
+    if (cur){
+      cur.content = (cur.content || '').replace(/\s+$/, '');
+      if (cur.role === 'assistant') extractMdReasoningSources(cur);
+      var cc = (cur.content || '').trim();
+      if (cc || cur.reasoning || (cur.imagesCount > 0)) msgs.push(cur);
+    }
+    cur = null;
+  }
+  while (i < lines.length){
+    var line = lines[i];
+    if (/^```/.test(line)){
+      inFence = !inFence;
+      if (cur) cur.content += line + '\n';
+      i++; continue;
+    }
+    var head = inFence ? null : /^##\s*(User|Assistant|我|DeepSeek|用户|AI)\s*$/i.exec(line);
+    if (head){
+      pushCur();
+      var h1 = head[1].toLowerCase();
+      cur = { role: (h1 === 'assistant' || h1 === 'deepseek' || h1 === 'ai') ? 'assistant' : 'user', content: '' };
+      var next = lines[i + 1];
+      if (next != null){
+        var attr = parseMdAttr(next);
+        if (attr){
+          i++;
+          if (typeof attr.t === 'number') cur.time = attr.t;
+          if (Array.isArray(attr.files)) cur.files = attr.files;
+          if (typeof attr.images === 'number') cur.imagesCount = attr.images;
+          if (typeof attr.m === 'string') cur.model = attr.m;
+          if (typeof attr.thinking === 'string') cur.effort = attr.thinking;
+          if (attr.search === 'on') cur.search = true;
+          else if (attr.search === 'off') cur.search = false;
+          if (typeof attr.super === 'string') cur.superFlag = attr.super;
+        }
+      }
+      i++; continue;
+    }
+    if (!cur){
+      if (line.trim() === '') { i++; continue; }
+      // 宽松模式：未出现角色标题，整篇视为一条用户消息
+      if (!title){
+        var h1m = /^#\s+(.+)$/.exec(line.trim());
+        if (h1m){ title = h1m[1].trim().slice(0, 60); i++; continue; }
+      }
+      cur = { role: 'user', content: '' };
+    }
+    cur.content += line + '\n';
+    i++;
+  }
+  pushCur();
+  if (!msgs.length) return null;
+  return { title: title || '导入的对话', createdAt: createdAt, messages: msgs.map(normalizeMdMessage) };
+}
+/* ---------- 导入分派 ---------- */
+var pendingMdImport = null;   // { title, createdAt, messages }
 function handleImportFile(file){
   if (!file) return;
   if (file.size > 30*1024*1024){ toast('文件过大（超过 30MB）'); return; }
+  var name = (file.name || '').toLowerCase();
+  var isMd = /\.(md|markdown)$/.test(name);
+  var isJson = /\.json$/.test(name);
+  if (!isMd && !isJson){ toast('仅支持导入本应用导出的 .md 或 .json 文件'); return; }
   var fr = new FileReader();
   fr.onload = function(){
-    var res = importConvsFromJSON(String(fr.result));
-    if (res.error){ toast('导入失败：' + res.error); return; }
-    saveConvs();
-    if (!currentConv() && convs.length){ currentId = convs[0].id; safeSet(LS.cur, currentId); }
-    renderAll();
-    toast('已导入 ' + res.imported + ' 个对话' + (res.skipped ? '，跳过 ' + res.skipped + ' 个重复' : ''));
+    var text = String(fr.result);
+    if (isJson){
+      var res = importConvsFromJSON(text);
+      if (res.error){ toast('导入失败：' + res.error); return; }
+      saveConvs();
+      if (!currentConv() && convs.length){ currentId = convs[0].id; safeSet(LS.cur, currentId); }
+      renderAll();
+      toast('已导入 ' + res.imported + ' 个对话' + (res.skipped ? '，跳过 ' + res.skipped + ' 个重复' : ''));
+      return;
+    }
+    var pr = parseMarkdownConversation(text);
+    if (!pr || !pr.messages.length){ toast('导入失败：未能从 Markdown 中解析出消息'); return; }
+    pendingMdImport = pr;
+    $('imp-info').textContent = '已解析出 ' + pr.messages.length + ' 条消息（标题：' + pr.title + '）。请选择导入方式：';
+    $('imp-mask').classList.add('show');
   };
   fr.onerror = function(){ toast('文件读取失败'); };
   fr.readAsText(file, 'utf-8');
+}
+function applyMdImport(mode){
+  if (!pendingMdImport) return;
+  var pr = pendingMdImport;
+  pendingMdImport = null;
+  $('imp-mask').classList.remove('show');
+  if (mode === 'new'){
+    var c = {
+      id: uid(),
+      title: pr.title || '导入的对话',
+      createdAt: (typeof pr.createdAt === 'number' && pr.createdAt) ? pr.createdAt : Date.now(),
+      updatedAt: Date.now(),
+      messages: pr.messages
+    };
+    convs.unshift(c);
+    currentId = c.id;
+    safeSet(LS.cur, currentId);
+    toast('已导入为新会话（' + pr.messages.length + ' 条消息）');
+  } else if (mode === 'append'){
+    var cur = currentConv();
+    if (!cur){
+      applyMdImport('new');
+      return;
+    }
+    for (var i=0;i<pr.messages.length;i++) cur.messages.push(pr.messages[i]);
+    cur.updatedAt = Date.now();
+    toast('已追加到当前会话（' + pr.messages.length + ' 条消息）');
+  }
+  saveConvs();
+  renderAll();
 }
 
 /* ---------- Markdown 渲染 ---------- */
@@ -1101,8 +1378,8 @@ async function sendMessage(){
   renderAttachPreview();
   autosize();
 
-  var asst = { id: uid(), role:'assistant', content:'', reasoning:'', status:'streaming',
-               model: model, searchEvents:[], annotations:null, serverCalls:null, usage:null };
+  var asst = { id: uid(), role:'assistant', content:'', reasoning:'', status:'streaming', time: Date.now(),
+               model: model, effort: settings.effort, search: !!settings.webSearch, searchEvents:[], annotations:null, serverCalls:null, usage:null };
   if (superMode){
     asst.kind = 'super';
     asst.model = '超级思考 · ' + (settings.effort === 'max' ? 'max' : 'high') + ' 档';
@@ -1590,9 +1867,16 @@ async function runSuperPipeline(conv, userMsg, asst, ctrl){
   var hasImages = !!(userMsg.images && userMsg.images.length);
   var ctx = { totalUsage: null, allSources: [] };
   var env = '【环境信息】今天是 ' + nowDateStr() + '。';
+  // 过程记录元数据（供末尾导出「思考过程」文件）
+  asst.super.startedAt = Date.now();
+  asst.super.effort = effort;
+  asst.super.taskText = truncText(userTextOf(userMsg), 200);
 
   function setStage(i, status, tries){
     var st = asst.super.stages[i];
+    var now = Date.now();
+    if ((status === 'running' || status === 'retry') && st.status !== status) st._t0 = now;
+    if (status === 'done' && st._t0){ st.ms = now - st._t0; delete st._t0; }
     st.status = status;
     if (tries != null) st.tries = tries;
     st.model = superStageModel(STAGE_IDS[i], hasImages);
@@ -1659,6 +1943,7 @@ async function runSuperPipeline(conv, userMsg, asst, ctrl){
     }
     var planJson = bestPlan.pj;
     var planSummary = planSummaryText(planJson);
+    asst.super.planTitle = (planJson && planJson.title) ? String(planJson.title).slice(0, 60) : '';
     // 初始化任务流程图（模块 → 整合 → 整体验收 → 输出）
     asst.super.flow = {
       nodes: planJson.modules.map(function(md){ return { name: md.name || '模块', status: 'pending', tries: 0 }; })
@@ -1836,6 +2121,7 @@ async function runSuperPipeline(conv, userMsg, asst, ctrl){
     asst.status = 'done';
     asst.sources = ctx.allSources.slice(0, 10).map(function(s){ return { url: s.url, title: s.title }; });
     asst.usage = ctx.totalUsage;
+    asst.super.totalMs = Date.now() - (asst.super.startedAt || Date.now());
     updateSuperUI(asst);
   } catch(e){
     var cur = asst.super.stages;
@@ -1849,6 +2135,120 @@ async function runSuperPipeline(conv, userMsg, asst, ctrl){
     updateSuperUI(asst);
     throw e;
   }
+}
+/* ---------- 超级思考结果文件导出 ---------- */
+function fmtMs(ms){
+  ms = Math.max(0, Math.round(ms || 0));
+  var s = Math.floor(ms / 1000);
+  var m2 = Math.floor(s / 60);
+  s = s % 60;
+  if (m2 > 0) return m2 + ' 分 ' + s + ' 秒';
+  return s + ' 秒';
+}
+function superFileBase(m){
+  var title = (m.super && m.super.planTitle) || '超级思考结果';
+  return { title: safeFileName(title), stamp: fileStamp() };
+}
+// 输出文件：最终产物的 Markdown
+function buildSuperOutputMd(m){
+  var lines = [];
+  lines.push('# ' + ((m.super && m.super.planTitle) || '超级思考结果'));
+  lines.push('');
+  lines.push('> 由 DeepSeek 本地助手 · 超级思考（' + (m.super && m.super.effort === 'max' ? 'max' : 'high') + ' 档）生成 · ' + nowDateStr() + ' · 总耗时 ' + fmtMs(m.super && m.super.totalMs));
+  lines.push('');
+  lines.push('## 输出内容');
+  lines.push('');
+  if (m.content) lines.push(m.content);
+  if (m.sources && m.sources.length){
+    lines.push('');
+    lines.push('## 参考来源');
+    for (var i=0;i<m.sources.length;i++) lines.push((i+1) + '. [' + (m.sources[i].title || m.sources[i].url) + '](' + m.sources[i].url + ')');
+  }
+  return lines.join('\n');
+}
+// 思考过程文件：从需求分析到输出排版的完整流水线记录
+function buildSuperProcessMd(m){
+  var sp = m.super || {};
+  var sts = sp.stages || [];
+  var a = sp.artifacts || {};
+  var lines = [];
+  lines.push('# 超级思考过程记录');
+  lines.push('');
+  lines.push('- 任务：' + (sp.taskText || '（未记录）').replace(/\n/g, ' '));
+  lines.push('- 模式：' + (sp.effort === 'max' ? 'max 档（阈值 80，重做上限 3 次）' : 'high 档（阈值 70，重做上限 2 次）'));
+  if (sp.startedAt) lines.push('- 开始时间：' + new Date(sp.startedAt).toLocaleString());
+  lines.push('- 总耗时：' + fmtMs(sp.totalMs || (sp.startedAt ? Date.now() - sp.startedAt : 0)));
+  if (m.usage) lines.push('- Tokens：输入 ' + (m.usage.prompt_tokens || 0) + ' · 输出 ' + (m.usage.completion_tokens || 0));
+  lines.push('');
+  lines.push('## 流水线总览');
+  lines.push('');
+  lines.push('| 阶段 | 模型 | 状态 | 尝试 | 耗时 |');
+  lines.push('|---|---|---|---|---|');
+  for (var i=0;i<sts.length;i++){
+    var st = sts[i];
+    var statusTxt = st.status === 'done' ? '完成' : (st.status === 'error' ? '出错' : ((st.status === 'running' || st.status === 'retry') ? '中断' : '未执行'));
+    lines.push('| ' + st.name + ' | ' + (st.model === 'deepseek-v4-pro' ? 'pro' : 'flash') + ' | ' + statusTxt + ' | ' + (st.tries || 1) + ' | ' + (st.ms != null ? fmtMs(st.ms) : '—') + ' |');
+  }
+  lines.push('');
+  if (a.req){ lines.push('## 需求分析'); lines.push(''); lines.push(a.req); lines.push(''); }
+  if (a.search1){ lines.push('## 初步检索'); lines.push(''); lines.push(a.search1); lines.push(''); }
+  if (a.plan || (a.planScores && a.planScores.length)){
+    lines.push('## 方案制定与评审');
+    lines.push('');
+    if (sp.planTitle) lines.push('方案标题：' + sp.planTitle);
+    if (a.plan){ lines.push(''); lines.push(a.plan); }
+    if (a.planScores && a.planScores.length){ lines.push(''); lines.push('**评审记录**'); lines.push(''); lines.push(a.planScores.join('\n\n')); }
+    lines.push('');
+  }
+  if (a.search2){ lines.push('## 深度检索（资料汇编）'); lines.push(''); lines.push(a.search2); lines.push(''); }
+  if (a.verify){ lines.push('## 真实性核验'); lines.push(''); lines.push(a.verify); lines.push(''); }
+  var mods = Array.isArray(a.modules) ? a.modules : [];
+  if (mods.length){
+    lines.push('## 模块制作与评审');
+    lines.push('');
+    for (var mi=0;mi<mods.length;mi++){
+      var r = mods[mi];
+      lines.push('### 模块 ' + (mi+1) + '：' + (r.name || '') + '（得分 ' + r.score + '，' + (r.passed ? '通过' : '未达标') + '）');
+      if (r.goal) lines.push('目标：' + r.goal);
+      if (r.accept) lines.push('验收标准：' + r.accept);
+      lines.push('');
+      if (r.content) lines.push(r.content);
+      if (r.scores && r.scores.length){ lines.push(''); lines.push('**评审记录**'); lines.push(''); lines.push(r.scores.join('\n\n')); }
+      lines.push('');
+    }
+  }
+  if (a.integration){ lines.push('## 内容整合'); lines.push(''); lines.push(a.integration); lines.push(''); }
+  if (a.smoke){ lines.push('## 沙箱执行报告'); lines.push(''); lines.push(a.smoke); lines.push(''); }
+  if (a.finalScores && a.finalScores.length){ lines.push('## 整体验收'); lines.push(''); lines.push(a.finalScores.join('\n\n')); lines.push(''); }
+  lines.push('## 输出排版（最终回答）');
+  lines.push('');
+  if (m.content) lines.push(m.content);
+  if (m.sources && m.sources.length){
+    lines.push('');
+    lines.push('## 参考来源');
+    for (var j=0;j<m.sources.length;j++) lines.push((j+1) + '. [' + (m.sources[j].title || m.sources[j].url) + '](' + m.sources[j].url + ')');
+  }
+  return lines.join('\n');
+}
+function findMessageById(id){
+  var c = currentConv();
+  if (!c) return null;
+  for (var i=0;i<c.messages.length;i++) if (c.messages[i].id === id) return c.messages[i];
+  return null;
+}
+function downloadSuperOutput(id){
+  var m = findMessageById(id);
+  if (!m){ toast('消息不存在'); return; }
+  var b = superFileBase(m);
+  downloadFile('输出_' + b.title + '_' + b.stamp + '.md', '\ufeff' + buildSuperOutputMd(m), 'text/markdown;charset=utf-8');
+  toast('已下载输出文件（Markdown）');
+}
+function downloadSuperProcess(id){
+  var m = findMessageById(id);
+  if (!m){ toast('消息不存在'); return; }
+  var b = superFileBase(m);
+  downloadFile('思考过程_' + b.title + '_' + b.stamp + '.md', '\ufeff' + buildSuperProcessMd(m), 'text/markdown;charset=utf-8');
+  toast('已下载思考过程文件（Markdown）');
 }
 function currentRunningIdx(stages){
   for (var i=0;i<stages.length;i++){
@@ -2232,10 +2632,14 @@ function messageHTML(m){
 }
 function msgActions(m){
   if (m.status === 'streaming') return '';
-  return '<div class="msg-actions">'
+  var h = '<div class="msg-actions">'
     + '<button class="icon-btn" data-copy="'+m.id+'" title="复制"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5" stroke="currentColor" stroke-width="1.3"/><path d="M10.5 5.5V4a1.5 1.5 0 00-1.5-1.5H4A1.5 1.5 0 002.5 4v5A1.5 1.5 0 004 10.5h1.5" stroke="currentColor" stroke-width="1.3"/></svg></button>'
-    + '<button class="icon-btn" data-withdraw="'+m.id+'" title="撤回此消息及之后的消息"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 4h10M6 4V2.8h4V4M4.2 4l.6 9a1 1 0 00.99.9h4.4a1 1 0 00.99-.9l.6-9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>'
-    + '</div>';
+    + '<button class="icon-btn" data-withdraw="'+m.id+'" title="撤回此消息及之后的消息"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 4h10M6 4V2.8h4V4M4.2 4l.6 9a1 1 0 00.99.9h4.4a1 1 0 00.99-.9l.6-9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>';
+  if (m.kind === 'super' && m.content && m.super && m.super.artifacts && Object.keys(m.super.artifacts).length){
+    h += '<button class="icon-btn" data-superout="'+m.id+'" title="下载输出文件（Markdown）"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M4 1.5h5.5L13 5v9a1 1 0 01-1 1H4a1 1 0 01-1-1v-11a1 1 0 011-1z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M8 6.5v4M6.5 8.8L8 10.5l1.5-1.7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>'
+      + '<button class="icon-btn" data-superproc="'+m.id+'" title="下载思考过程（Markdown）"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 2.5h7l3 3V13.5H3v-11z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M5.5 8h5M5.5 10.5h5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></button>';
+  }
+  return h + '</div>';
 }
 function updateLiveMsg(m){
   var el = liveEls[m.id];
@@ -2489,6 +2893,10 @@ function bindEvents(){
       });
       return;
     }
+    var soBtn = e.target.closest('[data-superout]');
+    if (soBtn){ downloadSuperOutput(soBtn.getAttribute('data-superout')); return; }
+    var spBtn = e.target.closest('[data-superproc]');
+    if (spBtn){ downloadSuperProcess(spBtn.getAttribute('data-superproc')); return; }
     var fCard = e.target.closest('.file-card');
     if (fCard){
       var fb = fCard.nextElementSibling;
@@ -2588,11 +2996,16 @@ function bindEvents(){
   $('btn-modal-cancel').addEventListener('click', closeSettings);
   $('modal-mask').addEventListener('click', function(e){ if (e.target === this) closeSettings(); });
   $('btn-export-all').addEventListener('click', exportAll);
+  $('btn-export-json').addEventListener('click', exportCurrentConvJson);
   $('btn-import').addEventListener('click', function(){ $('import-input').click(); });
   $('import-input').addEventListener('change', function(){
     handleImportFile(this.files && this.files[0]);
     this.value = '';
   });
+  $('btn-imp-cancel').addEventListener('click', function(){ pendingMdImport = null; $('imp-mask').classList.remove('show'); });
+  $('btn-imp-new').addEventListener('click', function(){ applyMdImport('new'); });
+  $('btn-imp-append').addEventListener('click', function(){ applyMdImport('append'); });
+  $('imp-mask').addEventListener('click', function(e){ if (e.target === this){ pendingMdImport = null; this.classList.remove('show'); } });
   $('btn-wipe').addEventListener('click', function(e){
     armAction('wipe', 'all', this, function(){
       convs = [];
@@ -2604,7 +3017,7 @@ function bindEvents(){
     });
   });
   document.addEventListener('keydown', function(e){
-    if (e.key === 'Escape') closeSettings();
+    if (e.key === 'Escape'){ closeSettings(); if ($('imp-mask').classList.contains('show')){ pendingMdImport = null; $('imp-mask').classList.remove('show'); } }
   });
 }
 
