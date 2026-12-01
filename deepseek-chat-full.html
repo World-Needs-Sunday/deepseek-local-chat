@@ -81,6 +81,7 @@ input,select,textarea{font-family:inherit;font-size:14px;color:var(--text)}
 .msg.user .msg-content{line-height:1.65}
 .msg-actions{position:absolute;top:6px;right:0;display:none;gap:2px;background:#fff;border:1px solid var(--border);border-radius:7px;padding:2px;box-shadow:0 2px 8px rgba(0,0,0,.05)}
 .msg:hover .msg-actions{display:flex}
+.msg.has-stop .msg-actions{display:flex;position:static;margin-top:8px;border:none;background:none;box-shadow:none;padding:0}
 .msg-actions .icon-btn{width:26px;height:26px}
 .msg-actions .icon-btn.armed{background:var(--danger);color:#fff}
 .msg-actions .icon-btn:hover:not(.armed){background:#f0f1f5}
@@ -242,12 +243,14 @@ input,select,textarea{font-family:inherit;font-size:14px;color:var(--text)}
 .super-head{font-size:12.5px;color:var(--text2);margin-bottom:8px;display:flex;align-items:center;gap:6px}
 .super-head .sdot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 5px rgba(24,160,88,.5);flex-shrink:0}
 .super-head .sdot.run{background:var(--accent);animation:blink 1.2s infinite}
+.super-head .sdot.stop{background:#d99a2b;box-shadow:0 0 5px rgba(217,154,43,.5)}
 .super-steps{display:flex;flex-wrap:wrap;gap:6px}
 .sp-chip{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text2);border:1px solid var(--border);border-radius:999px;padding:3px 10px;background:#fafbfc}
 .sp-chip.done{border-color:#b7e6cd;color:var(--ok);background:#f0faf4}
 .sp-chip.running{border-color:var(--accent);color:var(--accent);background:var(--accent-weak)}
 .sp-chip.retry{border-color:#f2c97b;color:#b7791f;background:#fdf6e8}
 .sp-chip.error{border-color:#f0b9b9;color:var(--danger);background:#fdf1f1}
+.sp-chip.stopped{border-color:#dfe3ea;color:#8a919f;background:#f5f6f9}
 .sp-chip .sp-ico{width:14px;text-align:center;font-style:normal;flex-shrink:0}
 .sp-chip .sp-m{font-size:10px;background:#eef0f5;color:var(--text2);border-radius:4px;padding:0 5px;font-weight:600}
 .sp-spin{width:10px;height:10px;border:2px solid #c7d2fe;border-top-color:var(--accent);border-radius:50%;animation:spin .8s linear infinite;display:inline-block}
@@ -266,6 +269,8 @@ input,select,textarea{font-family:inherit;font-size:14px;color:var(--text)}
 .f-node.running{border-color:var(--accent);color:var(--accent);background:var(--accent-weak)}
 .f-node.retry,.f-node.warn{border-color:#f2c97b;color:#b7791f;background:#fdf6e8}
 .f-node.error{border-color:#f0b9b9;color:var(--danger);background:#fdf1f1}
+.f-node.stopped{border-color:#dfe3ea;color:#8a919f;background:#f5f6f9}
+.super-stop{background:#fff8e6;border:1px solid #f0e2b6;border-radius:8px;padding:10px 14px;margin:10px 0;font-size:13px;color:#7a6a2f;line-height:1.8;white-space:pre-wrap;word-break:break-word}
 .f-arrow{color:#c3c9d4;font-size:12px}
 
 /* ---------- 响应式 ---------- */
@@ -715,10 +720,12 @@ function importConvsFromJSON(text){
             artifacts: (m.super.artifacts && typeof m.super.artifacts === 'object') ? m.super.artifacts : {},
             flow: (m.super.flow && Array.isArray(m.super.flow.nodes)) ? { nodes: m.super.flow.nodes } : { nodes: [] },
             planTitle: (typeof m.super.planTitle === 'string') ? m.super.planTitle : '',
+            planJson: (m.super.planJson && typeof m.super.planJson === 'object') ? m.super.planJson : null,
             taskText: (typeof m.super.taskText === 'string') ? m.super.taskText : '',
             effort: (typeof m.super.effort === 'string') ? m.super.effort : '',
             totalMs: (typeof m.super.totalMs === 'number') ? m.super.totalMs : 0,
-            startedAt: (typeof m.super.startedAt === 'number') ? m.super.startedAt : 0
+            startedAt: (typeof m.super.startedAt === 'number') ? m.super.startedAt : 0,
+            stopSummary: (typeof m.super.stopSummary === 'string') ? m.super.stopSummary : null
           };
         }
         nm.status = 'done';
@@ -1439,7 +1446,12 @@ async function sendMessage(){
 function handleSendError(e, conv, asst){
   if (e && e.name === 'AbortError'){
     var hasArtifacts = asst.super && Object.keys(asst.super.artifacts || {}).length;
-    if (asst.content || asst.reasoning || hasArtifacts){
+    if (asst.kind === 'super' && asst.super && hasArtifacts){
+      // 用户主动停止：生成中断摘要，标记为可恢复
+      asst.super.stopSummary = buildSuperStopSummary(asst);
+      asst.status = 'done';
+      asst.sources = asst.sources || deriveSources(asst);
+    } else if (asst.content || asst.reasoning || hasArtifacts){
       asst.status = 'done';
       if (asst.kind === 'super' && !asst.content){
         asst.content = '（生成已停止，中间过程保留在下方）';
@@ -1453,6 +1465,152 @@ function handleSendError(e, conv, asst){
     asst.error = (e && e.message) || '未知错误';
     if (asst.content) asst.status = 'done';
   }
+}
+/* ---------- 中断与断点续传 ---------- */
+// 是否存在可恢复的中断（阶段被停止或出错，且已有可复用的检查点）
+function hasSuperStop(m){
+  if (!m || m.kind !== 'super' || !m.super) return false;
+  var sts = m.super.stages || [];
+  var hasArt = !!(m.super.artifacts && Object.keys(m.super.artifacts).length);
+  for (var i=0;i<sts.length;i++){
+    if (sts[i].status === 'stopped') return true;
+    if (sts[i].status === 'error' && hasArt) return true;
+  }
+  return false;
+}
+// 中断摘要：已完成/未完成阶段与已验收模块
+function buildSuperStopSummary(m){
+  var sts = (m.super && m.super.stages) || [];
+  var a = (m.super && m.super.artifacts) || {};
+  var stopIdx = -1, doneNames = [], todoNames = [];
+  for (var i=0;i<sts.length;i++){
+    if ((sts[i].status === 'stopped' || sts[i].status === 'running' || sts[i].status === 'error') && stopIdx < 0) stopIdx = i;
+    if (sts[i].status === 'done') doneNames.push(sts[i].name);
+    else todoNames.push(sts[i].name);
+  }
+  var stopName = stopIdx >= 0 ? sts[stopIdx].name : '某';
+  var isErr = stopIdx >= 0 && sts[stopIdx].status === 'error';
+  var lines = [];
+  lines.push(isErr ? ('已在「' + stopName + '」阶段出错') : ('已在「' + stopName + '」阶段停止'));
+  lines.push('');
+  lines.push('**已完成：** ' + (doneNames.length ? doneNames.join(' → ') : '（无）'));
+  var mods = Array.isArray(a.modules) ? a.modules : [];
+  var passed = mods.filter(function(r){ return r.passed; });
+  if (passed.length){
+    lines.push('**已验收模块：** ' + passed.map(function(r){ return '「' + r.name + '」（得分 ' + r.score + '）'; }).join('、'));
+  }
+  lines.push('**未完成：** ' + (todoNames.length ? todoNames.join(' → ') : '（无）'));
+  lines.push('已完成内容保留在上方折叠面板中，可点下方「继续执行」从断点恢复，或「提取已完成部分」下载已完成模块。');
+  return lines.join('\n');
+}
+// 提取已完成部分为 Markdown（未经过整合与整体验收）
+function buildSuperPartialMd(m){
+  var a = (m.super && m.super.artifacts) || {};
+  var mods = Array.isArray(a.modules) ? a.modules : [];
+  var passed = [];
+  for (var i=0;i<mods.length;i++) if (mods[i].passed) passed.push({ idx: i+1, r: mods[i] });
+  var lines = [];
+  lines.push('# 已完成部分（超级思考中断提取）');
+  lines.push('');
+  lines.push('> 任务：' + ((m.super && m.super.taskText) || '（未记录）').replace(/\n/g, ' '));
+  lines.push('> 提取时间：' + nowDateStr());
+  lines.push('> 注意：以下内容仅包含已通过验收的模块，未经过内容整合与整体验收。');
+  lines.push('');
+  if (!passed.length){
+    lines.push('（暂无已验收通过的模块，可先「继续执行」）');
+  }
+  for (var k=0;k<passed.length;k++){
+    lines.push('## 模块 ' + passed[k].idx + '：' + passed[k].r.name);
+    lines.push('');
+    if (passed[k].r.content) lines.push(passed[k].r.content);
+    lines.push('');
+  }
+  return lines.join('\n');
+}
+function findUserMsgBefore(conv, asstId){
+  if (!conv || !Array.isArray(conv.messages)) return null;
+  var idx = -1;
+  for (var i=0;i<conv.messages.length;i++) if (conv.messages[i].id === asstId){ idx = i; break; }
+  if (idx < 0) return null;
+  for (var j=idx-1;j>=0;j--){
+    if (conv.messages[j].role === 'user') return conv.messages[j];
+  }
+  return null;
+}
+// 从断点继续执行流水线
+function resumeSuperMessage(id){
+  if (streaming){ toast('当前有任务正在生成，请稍候'); return; }
+  var c = currentConv();
+  if (!c) return;
+  var mi = -1;
+  for (var i=0;i<c.messages.length;i++) if (c.messages[i].id === id){ mi = i; break; }
+  if (mi < 0){ toast('消息不存在'); return; }
+  var m = c.messages[mi];
+  if (m.kind !== 'super' || !m.super){ toast('该消息不支持继续执行'); return; }
+  if (!hasSuperStop(m)){ toast('该流水线没有可恢复的中断点'); return; }
+  var userMsg = findUserMsgBefore(c, id);
+  if (!userMsg){ toast('未找到对应的用户消息，无法继续执行'); return; }
+  m.status = 'streaming';
+  m.error = '';
+  m.super.stopSummary = null;
+  var sts = m.super.stages || [];
+  for (var si=0;si<sts.length;si++) if (sts[si].status === 'stopped' || sts[si].status === 'error') sts[si].status = 'pending';
+  var nodes = (m.super.flow && m.super.flow.nodes) || [];
+  for (var ni=0;ni<nodes.length;ni++) if (nodes[ni].status === 'stopped' || nodes[ni].status === 'error') nodes[ni].status = 'pending';
+  saveConvs();
+  streaming = true;
+  updateBusyUI();
+  renderAll();
+  scrollToBottom(true);
+  var ctrl = new AbortController();
+  activeAbort = ctrl;
+  toast('已从断点继续执行（已完成阶段将跳过）');
+  runSuperPipeline(c, userMsg, m, ctrl, { resume: true }).then(function(){
+    streaming = false;
+    activeAbort = null;
+    updateBusyUI();
+    saveConvs();
+    renderAll();
+  }).catch(function(e){
+    handleSendError(e, c, m);
+    streaming = false;
+    activeAbort = null;
+    updateBusyUI();
+    saveConvs();
+    renderAll();
+  });
+}
+// 启动自愈：把残留的 running 状态超级思考消息标记为可恢复中断（刷新/崩溃后）
+function healInterruptedSupers(){
+  var changed = false;
+  for (var ci=0;ci<convs.length;ci++){
+    var ms = convs[ci] && convs[ci].messages;
+    if (!Array.isArray(ms)) continue;
+    for (var mi=0;mi<ms.length;mi++){
+      var m = ms[mi];
+      if (m.kind === 'super' && m.status === 'streaming' && m.super){
+        m.status = 'done';
+        var sts = m.super.stages || [];
+        for (var si=0;si<sts.length;si++){
+          if (sts[si].status === 'running' || sts[si].status === 'retry') sts[si].status = 'stopped';
+        }
+        var nodes = (m.super.flow && m.super.flow.nodes) || [];
+        for (var ni=0;ni<nodes.length;ni++){
+          if (nodes[ni].status === 'running' || nodes[ni].status === 'retry') nodes[ni].status = 'stopped';
+        }
+        m.super.stopSummary = buildSuperStopSummary(m);
+        changed = true;
+      }
+    }
+  }
+  if (changed) saveConvs();
+}
+function downloadSuperPartial(id){
+  var m = findMessageById(id);
+  if (!m){ toast('消息不存在'); return; }
+  var b = superFileBase(m);
+  downloadFile('已完成部分_' + b.title + '_' + b.stamp + '.md', '\ufeff' + buildSuperPartialMd(m), 'text/markdown;charset=utf-8');
+  toast('已下载已完成部分（Markdown）');
 }
 function consumeStream(resp, asst){
   return new Promise(function(resolve, reject){
@@ -1598,7 +1756,7 @@ function flowHTML(m){
   for (var i=0;i<nodes.length;i++){
     var n = nodes[i];
     if (i) out.push('<span class="f-arrow">→</span>');
-    var ic = n.status === 'done' ? '✓' : (n.status === 'running' ? '<span class="sp-spin"></span>' : (n.status === 'retry' ? '↻' : (n.status === 'warn' ? '⚠' : '·')));
+    var ic = n.status === 'done' ? '✓' : (n.status === 'running' ? '<span class="sp-spin"></span>' : (n.status === 'retry' ? '↻' : (n.status === 'warn' ? '⚠' : (n.status === 'stopped' ? '■' : (n.status === 'error' ? '!' : '·')))));
     var extra = (n.status === 'retry' && n.tries > 1) ? ' 第' + n.tries + '次' : '';
     out.push('<span class="f-node ' + n.status + '" title="' + escapeHtml(n.name) + '"><i class="sp-ico">' + ic + '</i>' + escapeHtml(n.name) + extra + '</span>');
   }
@@ -1709,7 +1867,7 @@ function backoffDelay(retry){
   var base = 2000 * Math.pow(2, retry);
   return Math.random() * Math.min(20000, base); // full jitter（AWS 公式）
 }
-function isUserAbort(signal){ return !!(signal && signal.aborted); }
+function isUserAbort(x){ return !!(x && (x.aborted || x.name === 'AbortError')); }
 function isRetryableStatus(st){ return st === 429 || st >= 500; }
 function combineSignal(signal, timeoutMs){
   try {
@@ -1768,22 +1926,23 @@ async function superStageCall(messages, cfg){
   // HTTP 层：最多 2 次尝试（首次 + 1 次重试），仅对可重试错误重试
   for (var attempt = 0; attempt < 2; attempt++){
     if (attempt > 0){
-      if (isUserAbort(cfg.signal)) throw lastErr || new DOMException('aborted', 'AbortError');
+      if (isUserAbort(cfg.signal)) throw new DOMException('aborted', 'AbortError');
       await sleep(backoffDelay(attempt - 1));
-      if (isUserAbort(cfg.signal)) throw lastErr || new DOMException('aborted', 'AbortError');
+      if (isUserAbort(cfg.signal)) throw new DOMException('aborted', 'AbortError');
     }
     try {
       resp = await fetch(API_BASE + '/chat/completions', {
         method:'POST', headers: headers, body: JSON.stringify(body), signal: combineSignal(cfg.signal, timeoutMs)
       });
     } catch(e){
-      if (isUserAbort(cfg.signal)){ circuitFail(stageId); throw e; }
+      if (isUserAbort(cfg.signal)) throw e;   // 用户主动停止：不重试、不计入熔断
       lastErr = new Error('请求失败或超时：' + (e && e.message ? e.message : e));
       continue;
     }
     if (resp.ok){
       try { data = await resp.json(); }
       catch(e){
+        if (isUserAbort(cfg.signal)) throw e;   // 用户主动停止发生在读取响应体时
         lastErr = new Error('响应解析失败：' + (e && e.message ? e.message : e));
         continue;
       }
@@ -1839,6 +1998,7 @@ async function superStageCall(messages, cfg){
           method:'POST', headers: headers, body: JSON.stringify(fixBody), signal: combineSignal(cfg.signal, timeoutMs)
         });
       } catch(e){
+        if (isUserAbort(e)) throw e;
         fixResp = null;
       }
       if (fixResp && fixResp.ok){
@@ -1859,18 +2019,28 @@ async function superStageCall(messages, cfg){
   return { content: content, annotations: msg && msg.annotations, server_tool_calls: msg && msg.server_tool_calls, usage: data.usage, repaired: false };
 }
 
-async function runSuperPipeline(conv, userMsg, asst, ctrl){
-  var effort = settings.effort;                       // 'high' | 'max'
+async function runSuperPipeline(conv, userMsg, asst, ctrl, opts){
+  opts = opts || {};
+  var resume = !!opts.resume;
+  var effort = (resume && asst.super && asst.super.effort) ? asst.super.effort : settings.effort;  // 恢复沿用中断时的档位
   var maxRetry = effort === 'max' ? 3 : 2;
   var threshold = effort === 'max' ? 80 : 70;
   var deepRounds = effort === 'max' ? 2 : 1;
   var hasImages = !!(userMsg.images && userMsg.images.length);
-  var ctx = { totalUsage: null, allSources: [] };
+  var ctx = {
+    totalUsage: (resume && asst.usage) ? JSON.parse(JSON.stringify(asst.usage)) : null,
+    allSources: (resume && Array.isArray(asst.sources)) ? asst.sources.map(function(s){ return { url: s.url, title: s.title }; }) : []
+  };
   var env = '【环境信息】今天是 ' + nowDateStr() + '。';
   // 过程记录元数据（供末尾导出「思考过程」文件）
-  asst.super.startedAt = Date.now();
-  asst.super.effort = effort;
-  asst.super.taskText = truncText(userTextOf(userMsg), 200);
+  if (resume){
+    asst.super.stopSummary = null;
+    if (!asst.super.startedAt) asst.super.startedAt = Date.now();
+  } else {
+    asst.super.startedAt = Date.now();
+    asst.super.effort = effort;
+    asst.super.taskText = truncText(userTextOf(userMsg), 200);
+  }
 
   function setStage(i, status, tries){
     var st = asst.super.stages[i];
@@ -1881,6 +2051,7 @@ async function runSuperPipeline(conv, userMsg, asst, ctrl){
     if (tries != null) st.tries = tries;
     st.model = superStageModel(STAGE_IDS[i], hasImages);
     updateSuperUI(asst);
+    if (status === 'done' || status === 'stopped') saveConvs();  // 阶段级检查点持久化（刷新可恢复）
   }
   function setArtifact(k, v){ asst.super.artifacts[k] = v; }
   function addUsage(u){
@@ -1892,103 +2063,136 @@ async function runSuperPipeline(conv, userMsg, asst, ctrl){
     if (u.completion_tokens_details) ctx.totalUsage.completion_tokens_details.reasoning_tokens += u.completion_tokens_details.reasoning_tokens || 0;
   }
   var STAGE_IDS = ['req','search1','plan','planScore','search2','verify','draft','score','integrate','finalCheck','output'];
+  var sts = asst.super.stages;
+  function phaseDone(i){ return !!(sts[i] && sts[i].status === 'done'); }
 
   try {
     // ① 需求猜测
-    setStage(0, 'running', 1);
-    var reqSys = env + '\n\n你是需求分析专家。请根据用户的问题' + (hasImages ? '（可能包含图片，请结合图片内容）' : '') + '推测用户的真实需求与深层意图，输出《需求评价报告》，包含：\n1. 核心需求\n2. 隐含需求\n3. 成功标准（尽量具体、可验证；优先给出可在代码层面自检或逻辑推理验证的标准，例如无报错、逻辑正确、含自测用例、静态检查通过，不要依赖真实设备实测、性能录制、截图等无法自动执行的验证）\n4. 约束与边界\n5. 期望输出形式。\n只输出报告本身，不要执行任务。';
-    var reqRes = await superStageCall([{ role:'system', content: reqSys }, { role:'user', content: userContentBlocks(userMsg, true) }], { model: superStageModel('req', hasImages), stageId: 'req', signal: ctrl.signal });
-    setArtifact('req', reqRes.content); addUsage(reqRes.usage); setStage(0, 'done');
+    var reqRes;
+    if (phaseDone(0)){
+      reqRes = { content: asst.super.artifacts.req || '', usage: null };
+    } else {
+      setStage(0, 'running', 1);
+      var reqSys = env + '\n\n你是需求分析专家。请根据用户的问题' + (hasImages ? '（可能包含图片，请结合图片内容）' : '') + '推测用户的真实需求与深层意图，输出《需求评价报告》，包含：\n1. 核心需求\n2. 隐含需求\n3. 成功标准（尽量具体、可验证；优先给出可在代码层面自检或逻辑推理验证的标准，例如无报错、逻辑正确、含自测用例、静态检查通过，不要依赖真实设备实测、性能录制、截图等无法自动执行的验证）\n4. 约束与边界\n5. 期望输出形式。\n只输出报告本身，不要执行任务。';
+      reqRes = await superStageCall([{ role:'system', content: reqSys }, { role:'user', content: userContentBlocks(userMsg, true) }], { model: superStageModel('req', hasImages), stageId: 'req', signal: ctrl.signal });
+      setArtifact('req', reqRes.content); addUsage(reqRes.usage); setStage(0, 'done');
+    }
 
     // ② 初步检索（联网，优先相似案例）
-    setStage(1, 'running', 1);
     var search1Res = null;
-    try {
-      var s1Sys = env + '\n\n你是信息检索助手。请联网搜索与《需求评价报告》相关的资料，**优先查找网上相似的案例、范例、教程、参考实现**，并对检索结果做摘要整理：分条列出找到的相似案例与关键信息，注明来源标题。';
-      search1Res = await superStageCall([{ role:'system', content: s1Sys }, { role:'user', content: '原始问题：\n' + userTextOf(userMsg) + '\n\n《需求评价报告》：\n' + reqRes.content }], { model: 'deepseek-flash', tools: WEB_TOOL, stageId: 'search1', signal: ctrl.signal });
-      setArtifact('search1', search1Res.content);
-      ctx.allSources = mergeSources(ctx.allSources, extractSources(search1Res));
-    } catch(e){ setArtifact('search1', '（检索失败：' + e.message + '）'); }
-    addUsage(search1Res && search1Res.usage); setStage(1, 'done');
+    if (!phaseDone(1)){
+      setStage(1, 'running', 1);
+      try {
+        var s1Sys = env + '\n\n你是信息检索助手。请联网搜索与《需求评价报告》相关的资料，**优先查找网上相似的案例、范例、教程、参考实现**，并对检索结果做摘要整理：分条列出找到的相似案例与关键信息，注明来源标题。';
+        search1Res = await superStageCall([{ role:'system', content: s1Sys }, { role:'user', content: '原始问题：\n' + userTextOf(userMsg) + '\n\n《需求评价报告》：\n' + reqRes.content }], { model: 'deepseek-flash', tools: WEB_TOOL, stageId: 'search1', signal: ctrl.signal });
+        setArtifact('search1', search1Res.content);
+        ctx.allSources = mergeSources(ctx.allSources, extractSources(search1Res));
+      } catch(e){ if (isUserAbort(e)) throw e; setArtifact('search1', '（检索失败：' + e.message + '）'); }
+      addUsage(search1Res && search1Res.usage); setStage(1, 'done');
+    }
 
     // ③④ 方案制定（结构化 JSON + 流程图）+ 方案评分（整改式重做，取最优）
     var bestPlan = { pj: null, text: '', score: -1, issues: [], reason: '' };
     var planPrevText = '', planIssues = null;
     var planScores = [];
-    for (var t = 1; t <= maxRetry + 1; t++){
-      setStage(2, t > 1 ? 'retry' : 'running', t);
-      var pSys = env + '\n\n你是方案架构师。基于《需求评价报告》与检索摘要，制定一份执行方案，输出 JSON 对象（不要输出其他内容）：\n{"title":"方案标题","overview":"一句话概述","flowchart":"文字流程：模块一 → 模块二 → … → 内容整合 → 整体验收 → 输出","modules":[{"name":"模块名称","goal":"模块目标","accept":"模块验收标准","points":"内容要点"}],"integration":{"goal":"整合目标","accept":"整合验收标准"},"final_check":{"accept":"整体验收标准"}}\n要求：把任务拆分为 2~6 个可独立验收的模块，按执行顺序排列；长任务必须拆分，简单任务可只分 1 个模块；每个模块的验收标准必须具体且可在纯代码层面自检或逻辑推理验证（如无 console 报错、逻辑正确、含自测用例、静态检查通过、参数一致性），不得把真实设备实测、性能录制、截图、长时间运行观察等无法自动执行的验证作为硬性验收项（可作为可选建议）。';
-      var pUser = '《需求评价报告》：\n' + reqRes.content + '\n\n检索摘要：\n' + (asst.super.artifacts.search1 || '（无）')
-        + (planPrevText ? '\n\n' + revisionPack(planPrevText, planIssues, null) : '');
-      var planRes = await superStageCall([{ role:'system', content: pSys }, { role:'user', content: pUser }], { model: superStageModel('plan', hasImages), json: true, stageId: 'plan', signal: ctrl.signal });
-      planPrevText = planRes.content;
-      var pj = parsePlanJson(planRes.content) || fallbackPlan();
-      setArtifact('plan', planSummaryText(pj)); addUsage(planRes.usage);
-      setStage(2, 'done');
-      setStage(3, 'running', t);
-      var scSys = env + '\n\n你是方案评审员。对照《需求评价报告》评审执行方案，输出 JSON 对象：{"score": 0到100的整数,"pass": true或false,"issues": [{"point": "问题点","suggestion": "修改建议"}],"summary": "总体简评"}。评审维度：模块拆分是否合理、验收标准是否可验证、流程是否完整、是否满足需求报告。';
-      var scRes = null, scoreCallErr = '';
-      try {
-        scRes = await superStageCall([{ role:'system', content: scSys }, { role:'user', content: '《需求评价报告》：\n' + reqRes.content + '\n\n执行方案：\n' + planRes.content }], { model: 'deepseek-flash', json: true, stageId: 'planScore', signal: ctrl.signal });
-      } catch(e){ scoreCallErr = (e && e.message) || '评分调用失败'; }
-      addUsage(scRes && scRes.usage);
-      var p = parseScoreJson(scRes ? scRes.content : '', threshold);
-      if (!p) p = { score: 0, pass: false, reason: scoreCallErr || '（评分解析失败，按未通过处理）', issues: [] };
-      planScores.push('第' + t + '次：得分 ' + p.score + (p.pass ? '，通过' : '，未通过') + (p.reason ? '\n—— ' + p.reason : ''));
-      setArtifact('planScores', planScores);
-      if (p.score > bestPlan.score) bestPlan = { pj: pj, text: planPrevText, score: p.score, issues: p.issues || [], reason: p.reason || '' };
-      setStage(3, 'done');
-      if (p.pass || t > maxRetry) break;
-      planIssues = (p.issues && p.issues.length) ? p.issues : [{ point: p.reason || '方案需改进', suggestion: '' }];
+    var planJson, planSummary;
+    if (phaseDone(2) && phaseDone(3) && asst.super.planJson){
+      // 恢复：直接复用已持久化的方案结构
+      planJson = asst.super.planJson;
+      planSummary = planSummaryText(planJson);
+      bestPlan = { pj: planJson, text: asst.super.artifacts.plan || '', score: -1, issues: [], reason: '' };
+      planScores = Array.isArray(asst.super.artifacts.planScores) ? asst.super.artifacts.planScores : [];
+    } else {
+      for (var t = 1; t <= maxRetry + 1; t++){
+        setStage(2, t > 1 ? 'retry' : 'running', t);
+        var pSys = env + '\n\n你是方案架构师。基于《需求评价报告》与检索摘要，制定一份执行方案，输出 JSON 对象（不要输出其他内容）：\n{"title":"方案标题","overview":"一句话概述","flowchart":"文字流程：模块一 → 模块二 → … → 内容整合 → 整体验收 → 输出","modules":[{"name":"模块名称","goal":"模块目标","accept":"模块验收标准","points":"内容要点"}],"integration":{"goal":"整合目标","accept":"整合验收标准"},"final_check":{"accept":"整体验收标准"}}\n要求：把任务拆分为 2~6 个可独立验收的模块，按执行顺序排列；长任务必须拆分，简单任务可只分 1 个模块；每个模块的验收标准必须具体且可在纯代码层面自检或逻辑推理验证（如无 console 报错、逻辑正确、含自测用例、静态检查通过、参数一致性），不得把真实设备实测、性能录制、截图、长时间运行观察等无法自动执行的验证作为硬性验收项（可作为可选建议）。';
+        var pUser = '《需求评价报告》：\n' + reqRes.content + '\n\n检索摘要：\n' + (asst.super.artifacts.search1 || '（无）')
+          + (planPrevText ? '\n\n' + revisionPack(planPrevText, planIssues, null) : '');
+        var planRes = await superStageCall([{ role:'system', content: pSys }, { role:'user', content: pUser }], { model: superStageModel('plan', hasImages), json: true, stageId: 'plan', signal: ctrl.signal });
+        planPrevText = planRes.content;
+        var pj = parsePlanJson(planRes.content) || fallbackPlan();
+        setArtifact('plan', planSummaryText(pj)); addUsage(planRes.usage);
+        setStage(2, 'done');
+        setStage(3, 'running', t);
+        var scSys = env + '\n\n你是方案评审员。对照《需求评价报告》评审执行方案，输出 JSON 对象：{"score": 0到100的整数,"pass": true或false,"issues": [{"point": "问题点","suggestion": "修改建议"}],"summary": "总体简评"}。评审维度：模块拆分是否合理、验收标准是否可验证、流程是否完整、是否满足需求报告。';
+        var scRes = null, scoreCallErr = '';
+        try {
+          scRes = await superStageCall([{ role:'system', content: scSys }, { role:'user', content: '《需求评价报告》：\n' + reqRes.content + '\n\n执行方案：\n' + planRes.content }], { model: 'deepseek-flash', json: true, stageId: 'planScore', signal: ctrl.signal });
+        } catch(e){ if (isUserAbort(e)) throw e; scoreCallErr = (e && e.message) || '评分调用失败'; }
+        addUsage(scRes && scRes.usage);
+        var p = parseScoreJson(scRes ? scRes.content : '', threshold);
+        if (!p) p = { score: 0, pass: false, reason: scoreCallErr || '（评分解析失败，按未通过处理）', issues: [] };
+        planScores.push('第' + t + '次：得分 ' + p.score + (p.pass ? '，通过' : '，未通过') + (p.reason ? '\n—— ' + p.reason : ''));
+        setArtifact('planScores', planScores);
+        if (p.score > bestPlan.score) bestPlan = { pj: pj, text: planPrevText, score: p.score, issues: p.issues || [], reason: p.reason || '' };
+        setStage(3, 'done');
+        if (p.pass || t > maxRetry) break;
+        planIssues = (p.issues && p.issues.length) ? p.issues : [{ point: p.reason || '方案需改进', suggestion: '' }];
+      }
+      planJson = bestPlan.pj;
+      planSummary = planSummaryText(planJson);
+      asst.super.planTitle = (planJson && planJson.title) ? String(planJson.title).slice(0, 60) : '';
+      asst.super.planJson = planJson;   // 持久化方案结构（断点恢复需要）
+      // 初始化任务流程图（模块 → 整合 → 整体验收 → 输出）
+      asst.super.flow = {
+        nodes: planJson.modules.map(function(md){ return { name: md.name || '模块', status: 'pending', tries: 0 }; })
+          .concat([ { name:'内容整合', status:'pending', tries:0 }, { name:'整体验收', status:'pending', tries:0 }, { name:'输出', status:'pending', tries:0 } ])
+      };
+      updateSuperUI(asst);
     }
-    var planJson = bestPlan.pj;
-    var planSummary = planSummaryText(planJson);
-    asst.super.planTitle = (planJson && planJson.title) ? String(planJson.title).slice(0, 60) : '';
-    // 初始化任务流程图（模块 → 整合 → 整体验收 → 输出）
-    asst.super.flow = {
-      nodes: planJson.modules.map(function(md){ return { name: md.name || '模块', status: 'pending', tries: 0 }; })
-        .concat([ { name:'内容整合', status:'pending', tries:0 }, { name:'整体验收', status:'pending', tries:0 }, { name:'输出', status:'pending', tries:0 } ])
-    };
-    updateSuperUI(asst);
 
     // ⑤ 深度检索（high 1 轮 / max 2 轮交叉验证）
-    setStage(4, 'running', 1);
     var search2Text = '';
-    for (var r = 1; r <= deepRounds; r++){
-      var s2Sys, s2User;
-      if (r === 1){
-        s2Sys = env + '\n\n你是信息检索助手。请联网搜索执行方案所需的详细信息，**优先查找相似案例与参考实现**，输出《资料汇编》：关键信息分条列出并注明来源标题。';
-        s2User = '原始问题：\n' + userTextOf(userMsg) + '\n\n《需求评价报告》：\n' + reqRes.content + '\n\n执行方案：\n' + planSummary;
-      } else {
-        s2Sys = env + '\n\n请针对上一轮《资料汇编》中的关键事实做交叉验证：另找独立来源核对，指出哪些可信、哪些存疑，并补充来源。';
-        s2User = '上一轮《资料汇编》：\n' + search2Text;
+    if (phaseDone(4)){
+      search2Text = asst.super.artifacts.search2 || '';
+    } else {
+      setStage(4, 'running', 1);
+      for (var r = 1; r <= deepRounds; r++){
+        var s2Sys, s2User;
+        if (r === 1){
+          s2Sys = env + '\n\n你是信息检索助手。请联网搜索执行方案所需的详细信息，**优先查找相似案例与参考实现**，输出《资料汇编》：关键信息分条列出并注明来源标题。';
+          s2User = '原始问题：\n' + userTextOf(userMsg) + '\n\n《需求评价报告》：\n' + reqRes.content + '\n\n执行方案：\n' + planSummary;
+        } else {
+          s2Sys = env + '\n\n请针对上一轮《资料汇编》中的关键事实做交叉验证：另找独立来源核对，指出哪些可信、哪些存疑，并补充来源。';
+          s2User = '上一轮《资料汇编》：\n' + search2Text;
+        }
+        var s2Res = null;
+        try {
+          s2Res = await superStageCall([{ role:'system', content: s2Sys }, { role:'user', content: s2User }], { model: 'deepseek-flash', tools: WEB_TOOL, stageId: 'search2', signal: ctrl.signal });
+          search2Text += (r > 1 ? '\n\n【第' + r + '轮 · 交叉验证】\n' : '') + s2Res.content;
+          setArtifact('search2', search2Text);
+          ctx.allSources = mergeSources(ctx.allSources, extractSources(s2Res));
+          addUsage(s2Res.usage);
+        } catch(e){
+          if (isUserAbort(e)) throw e;
+          search2Text += '\n\n【第' + r + '轮检索失败：' + e.message + '】';
+          setArtifact('search2', search2Text);
+        }
       }
-      var s2Res = null;
-      try {
-        s2Res = await superStageCall([{ role:'system', content: s2Sys }, { role:'user', content: s2User }], { model: 'deepseek-flash', tools: WEB_TOOL, stageId: 'search2', signal: ctrl.signal });
-        search2Text += (r > 1 ? '\n\n【第' + r + '轮 · 交叉验证】\n' : '') + s2Res.content;
-        setArtifact('search2', search2Text);
-        ctx.allSources = mergeSources(ctx.allSources, extractSources(s2Res));
-        addUsage(s2Res.usage);
-      } catch(e){
-        search2Text += '\n\n【第' + r + '轮检索失败：' + e.message + '】';
-        setArtifact('search2', search2Text);
-      }
+      setStage(4, 'done');
     }
-    setStage(4, 'done');
 
     // ⑥ 真实性核验
-    setStage(5, 'running', 1);
-    var vSys = env + '\n\n你是事实核查员。请基于《资料汇编》与来源列表核对关键事实的可靠性，剔除存疑或矛盾内容，输出《核验报告》：\n1. 可信要点\n2. 存疑项及处理建议\n3. 修正后的关键信息。';
-    var vRes = await superStageCall([{ role:'system', content: vSys }, { role:'user', content: '执行方案：\n' + planSummary + '\n\n《资料汇编》：\n' + search2Text + '\n\n来源列表：\n' + sourcesText(ctx.allSources.slice(0, 12)) }], { model: superStageModel('verify', hasImages), stageId: 'verify', signal: ctrl.signal });
-    setArtifact('verify', vRes.content); addUsage(vRes.usage); setStage(5, 'done');
+    var vRes;
+    if (phaseDone(5)){
+      vRes = { content: asst.super.artifacts.verify || '', usage: null };
+    } else {
+      setStage(5, 'running', 1);
+      var vSys = env + '\n\n你是事实核查员。请基于《资料汇编》与来源列表核对关键事实的可靠性，剔除存疑或矛盾内容，输出《核验报告》：\n1. 可信要点\n2. 存疑项及处理建议\n3. 修正后的关键信息。';
+      vRes = await superStageCall([{ role:'system', content: vSys }, { role:'user', content: '执行方案：\n' + planSummary + '\n\n《资料汇编》：\n' + search2Text + '\n\n来源列表：\n' + sourcesText(ctx.allSources.slice(0, 12)) }], { model: superStageModel('verify', hasImages), stageId: 'verify', signal: ctrl.signal });
+      setArtifact('verify', vRes.content); addUsage(vRes.usage); setStage(5, 'done');
+    }
 
     // ⑦⑧ 逐模块制作-验收循环（整改式重做，通过后进入下一模块）
-    var modResults = [];
-    var completedText = '';
     var userMat = userMaterialText(userMsg);
     var relatedMat = truncText(search2Text + '\n\n来源列表：\n' + sourcesText(ctx.allSources.slice(0, 12)), 4000);
-    for (var mi = 0; mi < planJson.modules.length; mi++){
+    // 恢复：已验收模块直接复用产物，从下一个未完成模块继续
+    var modResults = Array.isArray(asst.super.artifacts.modules) ? asst.super.artifacts.modules : [];
+    var completedText = '';
+    for (var rc = 0; rc < modResults.length; rc++){
+      completedText = appendCompleted(completedText, modResults[rc].name, modResults[rc].content);
+    }
+    for (var mi = modResults.length; mi < planJson.modules.length; mi++){
       var md = planJson.modules[mi];
       asst.super.flow.nodes[mi].status = 'running'; asst.super.flow.nodes[mi].tries = 1;
       updateSuperUI(asst);
@@ -2023,7 +2227,7 @@ async function runSuperPipeline(conv, userMsg, asst, ctrl){
         var cRes = null, cScoreErr = '';
         try {
           cRes = await superStageCall([{ role:'system', content: cSys }, { role:'user', content: '【模块】\n' + (md.name || '') + '\n目标：' + (md.goal || '') + '\n验收标准：' + (md.accept || '') + '\n\n【前序模块行为摘要】（用于检查是否回退）\n' + truncText(completedText, 6000) + '\n\n【模块产出】\n' + dRes.content + '\n\n' + smokeReportText(modSmoke) }], { model: 'deepseek-flash', json: true, stageId: 'score', signal: ctrl.signal });
-        } catch(e){ cScoreErr = (e && e.message) || '评分调用失败'; }
+        } catch(e){ if (isUserAbort(e)) throw e; cScoreErr = (e && e.message) || '评分调用失败'; }
         addUsage(cRes && cRes.usage);
         var cp = parseScoreJson(cRes ? cRes.content : '', threshold);
         if (!cp) cp = { score: 0, pass: false, reason: cScoreErr || '（评分解析失败，按未通过处理）', issues: [] };
@@ -2047,42 +2251,48 @@ async function runSuperPipeline(conv, userMsg, asst, ctrl){
     var integPrev = '', integIssues = null;
     var finalScores = [];
     var modsText = modResults.map(function(r){ return '【' + r.name + '】\n' + r.content; }).join('\n\n');
-    for (var it = 1; it <= maxRetry + 1; it++){
-      if (it === 1){
-        asst.super.flow.nodes[integIdx].status = 'running'; asst.super.flow.nodes[integIdx].tries = 1;
-        setStage(8, 'running', 1);
-      } else {
-        asst.super.flow.nodes[integIdx].status = 'retry'; asst.super.flow.nodes[integIdx].tries = it;
-        setStage(8, 'retry', it);
+    var integDone = phaseDone(8) && phaseDone(9) && !!asst.super.artifacts.integration;
+    if (!integDone){
+      for (var it = 1; it <= maxRetry + 1; it++){
+        if (it === 1){
+          asst.super.flow.nodes[integIdx].status = 'running'; asst.super.flow.nodes[integIdx].tries = 1;
+          setStage(8, 'running', 1);
+        } else {
+          asst.super.flow.nodes[integIdx].status = 'retry'; asst.super.flow.nodes[integIdx].tries = it;
+          setStage(8, 'retry', it);
+        }
+        var itSys = env + '\n\n你是内容整合专家。请把各模块的产出整合为一份完整成品：统一格式与风格、补充模块间过渡、消除重复与冲突，达到整合验收标准。\n重要约束：1) 对照用户原始材料检查整体行为是否正确（如核心功能、关键参数不应被改坏）；2) 发现模块间冲突、参数不一致或遗留 bug 时，先修复再整合；3) 不得破坏各模块已通过验收的部分。直接输出整合后的完整成品。';
+        var itUser = '【用户原始材料（任务输入，供对照检查）】\n' + userMat + '\n\n《需求评价报告》：\n' + reqRes.content + '\n\n执行方案：\n' + planSummary
+          + '\n\n整合验收标准：\n' + ((planJson.integration && planJson.integration.accept) || '内容完整、格式统一')
+          + '\n\n各模块产出：\n' + modsText
+          + (integPrev ? '\n\n' + revisionPack(integPrev, integIssues, null) : '');
+        var integRes = await superStageCall([{ role:'system', content: itSys }, { role:'user', content: itUser }], { model: superStageModel('integrate', hasImages), stageId: 'integrate', signal: ctrl.signal });
+        integPrev = integRes.content; addUsage(integRes.usage);
+        setStage(8, 'done');
+        setStage(9, 'running', it);
+        asst.super.flow.nodes[integIdx + 1].status = 'running'; asst.super.flow.nodes[integIdx + 1].tries = it;
+        var fcSys = env + '\n\n你是整体验收评审员。对照《需求评价报告》与整体验收标准评审整合成品，输出 JSON 对象：{"score": 0到100的整数,"pass": true或false,"issues": [{"point": "问题点","suggestion": "修改建议"}],"summary": "总体简评"}。评审维度：内容完整准确、各模块衔接自然、排版清晰、达到整体验收标准；同时对照用户原始材料检查核心行为是否被改坏（如关键参数、核心功能回退），有回退必须列为问题。';
+        var integSmoke = isFullHtml(integRes.content) ? await runHtmlSmoke(integRes.content) : null;
+        setArtifact('smoke', smokeReportText(integSmoke));
+        var fcRes = null, fcErr = '';
+        try {
+          fcRes = await superStageCall([{ role:'system', content: fcSys }, { role:'user', content: '《需求评价报告》：\n' + reqRes.content + '\n\n整体验收标准：\n' + ((planJson.final_check && planJson.final_check.accept) || '') + '\n\n【用户原始材料前 20000 字符】（用于检查回退）\n' + truncText(userMat, 20000) + '\n\n整合成品：\n' + integRes.content + '\n\n' + smokeReportText(integSmoke) }], { model: 'deepseek-flash', json: true, stageId: 'finalCheck', signal: ctrl.signal });
+        } catch(e){ if (isUserAbort(e)) throw e; fcErr = (e && e.message) || '评分调用失败'; }
+        addUsage(fcRes && fcRes.usage);
+        var fp = parseScoreJson(fcRes ? fcRes.content : '', threshold);
+        if (!fp) fp = { score: 0, pass: false, reason: fcErr || '（评分解析失败，按未通过处理）', issues: [] };
+        finalScores.push('第' + it + '次：得分 ' + fp.score + (fp.pass ? '，通过' : '，未通过') + (fp.reason ? '\n—— ' + fp.reason : ''));
+        if (fp.score > bestInteg.score) bestInteg = { content: integRes.content, score: fp.score, issues: fp.issues || [], reason: fp.reason || '' };
+        setStage(9, 'done');
+        asst.super.flow.nodes[integIdx + 1].status = 'pending';
+        if (fp.pass || it > maxRetry) break;
+        integIssues = (fp.issues && fp.issues.length) ? fp.issues : [{ point: fp.reason || '需改进', suggestion: '' }];
       }
-      var itSys = env + '\n\n你是内容整合专家。请把各模块的产出整合为一份完整成品：统一格式与风格、补充模块间过渡、消除重复与冲突，达到整合验收标准。\n重要约束：1) 对照用户原始材料检查整体行为是否正确（如核心功能、关键参数不应被改坏）；2) 发现模块间冲突、参数不一致或遗留 bug 时，先修复再整合；3) 不得破坏各模块已通过验收的部分。直接输出整合后的完整成品。';
-      var itUser = '【用户原始材料（任务输入，供对照检查）】\n' + userMat + '\n\n《需求评价报告》：\n' + reqRes.content + '\n\n执行方案：\n' + planSummary
-        + '\n\n整合验收标准：\n' + ((planJson.integration && planJson.integration.accept) || '内容完整、格式统一')
-        + '\n\n各模块产出：\n' + modsText
-        + (integPrev ? '\n\n' + revisionPack(integPrev, integIssues, null) : '');
-      var integRes = await superStageCall([{ role:'system', content: itSys }, { role:'user', content: itUser }], { model: superStageModel('integrate', hasImages), stageId: 'integrate', signal: ctrl.signal });
-      integPrev = integRes.content; addUsage(integRes.usage);
-      setStage(8, 'done');
-      setStage(9, 'running', it);
-      asst.super.flow.nodes[integIdx + 1].status = 'running'; asst.super.flow.nodes[integIdx + 1].tries = it;
-      var fcSys = env + '\n\n你是整体验收评审员。对照《需求评价报告》与整体验收标准评审整合成品，输出 JSON 对象：{"score": 0到100的整数,"pass": true或false,"issues": [{"point": "问题点","suggestion": "修改建议"}],"summary": "总体简评"}。评审维度：内容完整准确、各模块衔接自然、排版清晰、达到整体验收标准；同时对照用户原始材料检查核心行为是否被改坏（如关键参数、核心功能回退），有回退必须列为问题。';
-      var integSmoke = isFullHtml(integRes.content) ? await runHtmlSmoke(integRes.content) : null;
-      setArtifact('smoke', smokeReportText(integSmoke));
-      var fcRes = null, fcErr = '';
-      try {
-        fcRes = await superStageCall([{ role:'system', content: fcSys }, { role:'user', content: '《需求评价报告》：\n' + reqRes.content + '\n\n整体验收标准：\n' + ((planJson.final_check && planJson.final_check.accept) || '') + '\n\n【用户原始材料前 20000 字符】（用于检查回退）\n' + truncText(userMat, 20000) + '\n\n整合成品：\n' + integRes.content + '\n\n' + smokeReportText(integSmoke) }], { model: 'deepseek-flash', json: true, stageId: 'finalCheck', signal: ctrl.signal });
-      } catch(e){ fcErr = (e && e.message) || '评分调用失败'; }
-      addUsage(fcRes && fcRes.usage);
-      var fp = parseScoreJson(fcRes ? fcRes.content : '', threshold);
-      if (!fp) fp = { score: 0, pass: false, reason: fcErr || '（评分解析失败，按未通过处理）', issues: [] };
-      finalScores.push('第' + it + '次：得分 ' + fp.score + (fp.pass ? '，通过' : '，未通过') + (fp.reason ? '\n—— ' + fp.reason : ''));
-      if (fp.score > bestInteg.score) bestInteg = { content: integRes.content, score: fp.score, issues: fp.issues || [], reason: fp.reason || '' };
-      setStage(9, 'done');
-      asst.super.flow.nodes[integIdx + 1].status = 'pending';
-      if (fp.pass || it > maxRetry) break;
-      integIssues = (fp.issues && fp.issues.length) ? fp.issues : [{ point: fp.reason || '需改进', suggestion: '' }];
+    } else {
+      bestInteg = { content: asst.super.artifacts.integration, score: -1, issues: [], reason: '' };
+      finalScores = Array.isArray(asst.super.artifacts.finalScores) ? asst.super.artifacts.finalScores : [];
     }
-    var integPassed = bestInteg.score >= threshold;
+    var integPassed = integDone ? (asst.super.flow.nodes[integIdx].status === 'done') : (bestInteg.score >= threshold);
     asst.super.flow.nodes[integIdx].status = integPassed ? 'done' : 'warn';
     asst.super.flow.nodes[integIdx + 1].status = integPassed ? 'done' : 'warn';
     setArtifact('integration', bestInteg.content);
@@ -2101,7 +2311,7 @@ async function runSuperPipeline(conv, userMsg, asst, ctrl){
       messages: iMsgs,
       stream: true,
       thinking: { type: 'enabled' },
-      reasoning_effort: settings.effort
+      reasoning_effort: effort
     };
     var resp9 = await fetch(API_BASE + '/chat/completions', {
       method:'POST',
@@ -2124,14 +2334,16 @@ async function runSuperPipeline(conv, userMsg, asst, ctrl){
     asst.super.totalMs = Date.now() - (asst.super.startedAt || Date.now());
     updateSuperUI(asst);
   } catch(e){
+    var userStop = isUserAbort(e);
     var cur = asst.super.stages;
     for (var i=0;i<cur.length;i++){
-      if (cur[i].status === 'running' || cur[i].status === 'retry') cur[i].status = 'error';
+      if (cur[i].status === 'running' || cur[i].status === 'retry') cur[i].status = userStop ? 'stopped' : 'error';
     }
     var fNodes = (asst.super.flow && asst.super.flow.nodes) || [];
     for (var fi=0;fi<fNodes.length;fi++){
-      if (fNodes[fi].status === 'running' || fNodes[fi].status === 'retry') fNodes[fi].status = 'error';
+      if (fNodes[fi].status === 'running' || fNodes[fi].status === 'retry') fNodes[fi].status = userStop ? 'stopped' : 'error';
     }
+    saveConvs();
     updateSuperUI(asst);
     throw e;
   }
@@ -2263,6 +2475,7 @@ function superChipsHTML(m){
     if (s.status === 'done') ic = '✓';
     else if (s.status === 'running') ic = '<span class="sp-spin"></span>';
     else if (s.status === 'retry') ic = '↻';
+    else if (s.status === 'stopped') ic = '■';
     else if (s.status === 'error') ic = '!';
     else ic = '·';
     var extra = (s.status === 'retry' && s.tries > 1) ? ' 第' + s.tries + '次' : '';
@@ -2309,10 +2522,7 @@ function superArtifactsHTML(m){
 function updateSuperUI(m){
   var el = liveEls[m.id];
   if (!el) return;
-  if (el.headEl){
-    var done = m.status !== 'streaming';
-    el.headEl.innerHTML = '<span class="sdot' + (done ? '' : ' run') + '"></span>' + (done ? '流水线完成 · 用时见下方' : '超级思考流水线运行中（约 1~3 分钟）');
-  }
+  if (el.headEl) el.headEl.innerHTML = superHeadHTML(m);
   if (el.stepsEl) el.stepsEl.innerHTML = superChipsHTML(m);
   var fh = flowHTML(m);
   if (el.flowEl){
@@ -2324,15 +2534,43 @@ function updateSuperUI(m){
   if (el.artsEl) el.artsEl.innerHTML = superArtifactsHTML(m);
   if (nearBottom()) scrollToBottom(false);
 }
+function superHeadHTML(m){
+  if (m.status === 'streaming') return '<span class="sdot run"></span>超级思考流水线运行中（约 1~3 分钟）';
+  if (m.super && m.super.stopSummary){
+    var first = String(m.super.stopSummary).split('\n')[0];
+    return '<span class="sdot stop"></span>' + escapeHtml(first);
+  }
+  return '<span class="sdot"></span>流水线完成';
+}
 function superMessageHTML(m, name){
-  var h = '<div class="msg assistant" data-id="' + m.id + '">'
+  var sp = m.super || {};
+  var hasBox = !!(sp.stopSummary || (sp.stages && sp.stages.length) || (sp.artifacts && Object.keys(sp.artifacts).length) || (sp.flow && sp.flow.nodes && sp.flow.nodes.length));
+  if (!hasBox){
+    // 无过程数据（如从 Markdown 导入的超级思考消息）：按普通消息渲染
+    var fh = '<div class="msg assistant" data-id="' + m.id + '">'
+      + '<div class="msg-avatar"><svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 2l6 3.5v5L8 14 2 10.5v-5L8 2z" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/></svg></div>'
+      + '<div class="msg-body">'
+      + '<div class="msg-name">' + name + '<span class="m-model">' + escapeHtml(m.model || '超级思考') + '</span></div>';
+    if (m.status === 'error' && !m.content){
+      fh += '<div class="msg-error"><b>出错了</b>' + escapeHtml(m.error || '未知错误') + '</div>';
+    } else if (m.content){
+      fh += '<div class="msg-content md">' + renderMarkdown(m.content) + '</div>';
+    } else if (m.status === 'streaming'){
+      fh += '<div class="msg-content"><span class="typing"><i></i><i></i><i></i></span></div>';
+    }
+    if (m.status !== 'streaming') fh += msgActions(m);
+    fh += '</div></div>';
+    return fh;
+  }
+  var h = '<div class="msg assistant' + (m.super && m.super.stopSummary ? ' has-stop' : '') + '" data-id="' + m.id + '">'
     + '<div class="msg-avatar"><svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 2l6 3.5v5L8 14 2 10.5v-5L8 2z" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/></svg></div>'
     + '<div class="msg-body">'
     + '<div class="msg-name">' + name + '<span class="m-model">' + escapeHtml(m.model || '超级思考') + '</span></div>'
     + '<div class="super-box">'
-    + '<div class="super-head">' + (m.status === 'streaming' ? '<span class="sdot run"></span>超级思考流水线运行中（约 1~3 分钟）' : '<span class="sdot"></span>流水线完成') + '</div>'
+    + '<div class="super-head">' + superHeadHTML(m) + '</div>'
     + '<div class="super-steps">' + superChipsHTML(m) + '</div>'
     + (m.super && m.super.flow && m.super.flow.nodes.length ? flowHTML(m) : '')
+    + (m.super && m.super.stopSummary ? '<div class="super-stop">' + escapeHtml(m.super.stopSummary) + '</div>' : '')
     + '<div class="super-arts">' + superArtifactsHTML(m) + '</div>'
     + '</div>';
   if (m.status === 'error' && !m.content){
@@ -2639,6 +2877,11 @@ function msgActions(m){
     h += '<button class="icon-btn" data-superout="'+m.id+'" title="下载输出文件（Markdown）"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M4 1.5h5.5L13 5v9a1 1 0 01-1 1H4a1 1 0 01-1-1v-11a1 1 0 011-1z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M8 6.5v4M6.5 8.8L8 10.5l1.5-1.7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>'
       + '<button class="icon-btn" data-superproc="'+m.id+'" title="下载思考过程（Markdown）"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 2.5h7l3 3V13.5H3v-11z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M5.5 8h5M5.5 10.5h5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></button>';
   }
+  if (hasSuperStop(m)){
+    h += '<button class="icon-btn" data-resume="'+m.id+'" title="继续执行：从断点恢复流水线（已完成阶段跳过，再次点击确认）"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M4.5 2.5l8 5.5-8 5.5v-11z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg></button>';
+    var hasPassed = (m.super && Array.isArray(m.super.artifacts.modules) && m.super.artifacts.modules.some(function(r){ return r.passed; }));
+    if (hasPassed) h += '<button class="icon-btn" data-superpart="'+m.id+'" title="提取已完成部分（下载 Markdown）"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 1.5v7M4.5 5L8 8.5 11.5 5M2.5 13.5h11" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>';
+  }
   return h + '</div>';
 }
 function updateLiveMsg(m){
@@ -2897,6 +3140,15 @@ function bindEvents(){
     if (soBtn){ downloadSuperOutput(soBtn.getAttribute('data-superout')); return; }
     var spBtn = e.target.closest('[data-superproc]');
     if (spBtn){ downloadSuperProcess(spBtn.getAttribute('data-superproc')); return; }
+    var partBtn = e.target.closest('[data-superpart]');
+    if (partBtn){ downloadSuperPartial(partBtn.getAttribute('data-superpart')); return; }
+    var resumeBtn = e.target.closest('[data-resume]');
+    if (resumeBtn){
+      armAction('resume', resumeBtn.getAttribute('data-resume'), resumeBtn, function(){
+        resumeSuperMessage(resumeBtn.getAttribute('data-resume'));
+      });
+      return;
+    }
     var fCard = e.target.closest('.file-card');
     if (fCard){
       var fb = fCard.nextElementSibling;
@@ -3024,6 +3276,7 @@ function bindEvents(){
 /* ---------- 启动 ---------- */
 function init(){
   bindEvents();
+  healInterruptedSupers();   // 刷新/崩溃残留的流水线标记为可恢复中断
   ensureConv();
   syncControls();
   renderAll();
