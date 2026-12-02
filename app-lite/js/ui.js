@@ -1,0 +1,551 @@
+/* ui.js —— 渲染、交互、事件绑定与启动
+ * 依赖：core、storage、data、md、attach、api、chat
+ */
+'use strict';
+(function(){
+var App = window.App;
+var C = App.core;
+var U = App.ui = {};
+var consts = C.consts;
+var state = C.state;
+
+/* ---------- 渲染 ---------- */
+U.renderAll = function(){
+  U.renderSidebar();
+  U.renderTopbar();
+  U.renderMessages();
+};
+U.renderSidebar = function(){
+  var list = C.$('conv-list');
+  var sorted = state.convs.slice().sort(function(a,b){ return b.updatedAt - a.updatedAt; });
+  if (!sorted.length){
+    list.innerHTML = '<div class="sb-empty">还没有对话<br>点击上方「新建对话」开始</div>';
+    return;
+  }
+  var html = '';
+  for (var i=0;i<sorted.length;i++){
+    var c = sorted[i];
+    var t = C.formatTime(c.updatedAt);
+    html += '<div class="conv-item'+(c.id===state.currentId?' active':'')+'" data-id="'+c.id+'">'
+          + '<span class="conv-title">'+C.escapeHtml(c.title||'新对话')+'</span>'
+          + '<span class="conv-time">'+t+'</span>'
+          + '<button class="conv-del" data-del="'+c.id+'" title="删除对话"><svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M2 4h12M5.5 4V2.5h5V4M3.5 4l.6 9a1.2 1.2 0 001.2 1.1h5.4a1.2 1.2 0 001.2-1.1l.6-9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>'
+          + '</div>';
+  }
+  list.innerHTML = html;
+};
+U.renderTopbar = function(){
+  var c = App.storage.currentConv();
+  C.$('conv-title').textContent = c ? (c.title || '新对话') : '新对话';
+};
+U.syncControls = function(){
+  var s = state.settings;
+  C.$('model-select').value = s.model;
+  var btns = C.$('effort-seg').querySelectorAll('button');
+  for (var i=0;i<btns.length;i++){
+    btns[i].classList.toggle('on', btns[i].getAttribute('data-v') === s.effort);
+  }
+  C.$('search-toggle').classList.toggle('on', !!s.webSearch);
+  C.$('api-key-input').value = s.apiKey;
+  C.$('sys-prompt-input').value = s.systemPrompt || '';
+};
+U.renderMessages = function(){
+  state.liveEls = {};
+  var inner = C.$('chat-inner');
+  var conv = App.storage.currentConv();
+  if (!conv || !conv.messages.length){
+    inner.innerHTML =
+      '<div id="empty-state">'
+      + '<svg class="es-logo" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#4d6bfe"/><text x="16" y="21.5" font-size="13" fill="#fff" text-anchor="middle" font-family="Arial" font-weight="bold">DS</text></svg>'
+      + '<h2>Hi，我是 DeepSeek 本地助手</h2>'
+      + '<p>支持图片识别、模型切换、思考强度调节与联网搜索<br>全部数据仅保存在本机浏览器中</p>'
+      + '</div>';
+    return;
+  }
+  var html = '';
+  for (var i=0;i<conv.messages.length;i++){
+    html += U.messageHTML(conv.messages[i]);
+  }
+  inner.innerHTML = html;
+  // 绑定流式消息的实时更新引用
+  for (var j=0;j<conv.messages.length;j++){
+    var m = conv.messages[j];
+    if (m.status === 'streaming'){
+      state.liveEls[m.id] = {
+        reasoningBody: inner.querySelector('.msg[data-id="'+m.id+'"] .reasoning-body'),
+        reasoningHead: inner.querySelector('.msg[data-id="'+m.id+'"] .reasoning-head'),
+        reasoningWrap: inner.querySelector('.msg[data-id="'+m.id+'"] .reasoning'),
+        reasoningTitle: inner.querySelector('.msg[data-id="'+m.id+'"] .r-title'),
+        reasoningIco: inner.querySelector('.msg[data-id="'+m.id+'"] .r-ico'),
+        contentEl: inner.querySelector('.msg[data-id="'+m.id+'"] .msg-content'),
+        statusEl: inner.querySelector('.msg[data-id="'+m.id+'"] .search-status')
+      };
+    }
+  }
+};
+U.messageHTML = function(m){
+  var h = '';
+  if (m.role === 'user'){
+    h += '<div class="msg user" data-id="'+m.id+'">'
+      + '<div class="msg-avatar"><svg width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="5.5" r="3" stroke="#fff" stroke-width="1.3"/><path d="M2.5 14c.8-3 3-4.5 5.5-4.5s4.7 1.5 5.5 4.5" stroke="#fff" stroke-width="1.3" stroke-linecap="round"/></svg></div>'
+      + '<div class="msg-body">'
+      + '<div class="msg-name">我</div>'
+      + (m.content ? '<div class="msg-content">'+C.escapeHtml(m.content).replace(/\n/g,'<br>')+'</div>' : '')
+      + (m.images && m.images.length ? '<div class="msg-imgs">'+m.images.map(function(img){
+          return '<img src="'+img+'" alt="" data-full="'+img+'">';
+        }).join('')+'</div>' : '')
+      + (m.files && m.files.length ? '<div class="msg-files">'+m.files.map(function(f){
+          var ext = C.fileExt(f.name);
+          return '<div class="file-card"><span class="f-ico"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M4 1.5h5L12.5 5v9.5h-8.5v-13z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M9 1.5V5h3.5" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg></span><span class="f-name">'+C.escapeHtml(f.name)+'</span><span class="f-size">'+C.fmtSize(f.size||0)+'</span>'+(ext?'<span class="f-badge">'+C.escapeHtml(ext)+'</span>':'')+'</div><pre class="file-body">'+C.escapeHtml(f.content||'')+'</pre>';
+        }).join('')+'</div>' : '')
+      + '</div>'
+      + U.msgActions(m)
+      + '</div>';
+  } else {
+    var name = 'DeepSeek';
+    if (m.status === 'error' && !m.content && !m.reasoning){
+      h += '<div class="msg assistant" data-id="'+m.id+'">'
+        + '<div class="msg-avatar"><svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 2l6 3.5v5L8 14 2 10.5v-5L8 2z" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/></svg></div>'
+        + '<div class="msg-body">'
+        + '<div class="msg-name">'+name+'</div>'
+        + '<div class="msg-error"><b>出错了</b>'+C.escapeHtml(m.error||'未知错误')+'</div>'
+        + '</div>'
+        + U.msgActions(m)
+        + '</div>';
+      return h;
+    }
+    var reasoningHTML = '';
+    if (m.reasoning || m.status === 'streaming'){
+      var thinking = m.status === 'streaming';
+      reasoningHTML = '<div class="reasoning'+(thinking?' open':'')+'">'
+        + '<button class="reasoning-head" type="button">'
+        + '<svg class="r-ico'+(thinking?'':' done')+'" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5" stroke-dasharray="9.5 9.5"/></svg>'
+        + '<span class="r-title">'+(thinking ? '正在思考……' : '思考过程')+'</span>'
+        + '<span class="r-more"><svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M3 6l5 5 5-5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>'
+        + '</button>'
+        + '<div class="reasoning-body">'+C.escapeHtml(m.reasoning||'')+'</div>'
+        + '</div>';
+    }
+    var searchHTML = '';
+    if (m.status === 'streaming'){
+      var last = m.searchEvents[m.searchEvents.length-1];
+      if (last){
+        searchHTML = '<div class="search-status"><span class="spin"></span><span>'+C.escapeHtml(App.api.searchStatusText(last))+'</span></div>';
+      }
+    }
+    var contentHTML;
+    if (m.content){
+      contentHTML = '<div class="msg-content md">'+App.md.renderMarkdown(m.content)+'</div>';
+    } else if (m.status === 'streaming'){
+      contentHTML = '<div class="msg-content"><span class="typing"><i></i><i></i><i></i></span></div>';
+    } else {
+      contentHTML = '';
+    }
+    var sourcesHTML = '';
+    if (m.status === 'done' && m.sources && m.sources.length){
+      sourcesHTML = '<div class="sources"><div class="sources-title">参考来源</div>'
+        + m.sources.map(function(s, idx){
+            return '<a href="'+C.escapeHtml(s.url)+'" target="_blank" rel="noopener noreferrer"><span class="s-idx">'+(idx+1)+'.</span><span class="s-t">'+C.escapeHtml(s.title)+'</span></a>';
+          }).join('')
+        + '</div>';
+    }
+    var usageHTML = '';
+    if (m.usage){
+      var u = m.usage;
+      var parts = ['输入 '+u.prompt_tokens];
+      if (u.completion_tokens_details && u.completion_tokens_details.reasoning_tokens){
+        parts.push('思考 '+u.completion_tokens_details.reasoning_tokens);
+      }
+      parts.push('输出 '+u.completion_tokens);
+      usageHTML = '<div class="usage-line">'+parts.join(' · ')+' tokens</div>';
+    }
+    h += '<div class="msg assistant" data-id="'+m.id+'">'
+      + '<div class="msg-avatar"><svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 2l6 3.5v5L8 14 2 10.5v-5L8 2z" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/></svg></div>'
+      + '<div class="msg-body">'
+      + '<div class="msg-name">'+name+'<span class="m-model">'+C.escapeHtml(consts.MODEL_LABEL[m.model]||m.model||'')+'</span></div>'
+      + reasoningHTML
+      + searchHTML
+      + contentHTML
+      + sourcesHTML
+      + usageHTML
+      + '</div>'
+      + U.msgActions(m)
+      + '</div>';
+  }
+  return h;
+};
+U.msgActions = function(m){
+  if (m.status === 'streaming') return '';
+  return '<div class="msg-actions">'
+    + '<button class="icon-btn" data-copy="'+m.id+'" title="复制"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5" stroke="currentColor" stroke-width="1.3"/><path d="M10.5 5.5V4a1.5 1.5 0 00-1.5-1.5H4A1.5 1.5 0 002.5 4v5A1.5 1.5 0 004 10.5h1.5" stroke="currentColor" stroke-width="1.3"/></svg></button>'
+    + '<button class="icon-btn" data-withdraw="'+m.id+'" title="撤回此消息及之后的消息"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 4h10M6 4V2.8h4V4M4.2 4l.6 9a1 1 0 00.99.9h4.4a1 1 0 00.99-.9l.6-9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>'
+    + '</div>';
+};
+U.updateLiveMsg = function(m){
+  var el = state.liveEls[m.id];
+  if (!el) return;
+  if (el.reasoningBody) el.reasoningBody.textContent = m.reasoning;
+  if (el.contentEl){
+    if (m.content){
+      el.contentEl.className = 'msg-content md';
+      el.contentEl.innerHTML = App.md.renderMarkdown(m.content);
+    } else {
+      el.contentEl.className = 'msg-content';
+      el.contentEl.innerHTML = '<span class="typing"><i></i><i></i><i></i></span>';
+    }
+  }
+  if (el.reasoningWrap && m.reasoning) el.reasoningWrap.classList.add('open');
+  if (el.statusEl){
+    var last = m.searchEvents[m.searchEvents.length-1];
+    if (last && !m.content){
+      el.statusEl.innerHTML = '<span class="spin"></span><span>'+C.escapeHtml(App.api.searchStatusText(last))+'</span>';
+    } else if (el.statusEl){
+      el.statusEl.innerHTML = '<span class="spin"></span><span>正在生成回答……</span>';
+    }
+  }
+};
+
+/* ---------- 交互 ---------- */
+U.scrollToBottom = function(force){
+  var sc = C.$('chat-scroll');
+  if (force || U.nearBottom()) sc.scrollTop = sc.scrollHeight;
+};
+U.nearBottom = function(){
+  var sc = C.$('chat-scroll');
+  return sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120;
+};
+U.updateBusyUI = function(){
+  var btn = C.$('send-btn');
+  if (state.streaming){
+    btn.classList.add('stop');
+    btn.innerHTML = '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><rect x="3" y="3" width="10" height="10" rx="2"/></svg>';
+    btn.title = '停止生成';
+    btn.disabled = false;
+  } else {
+    btn.classList.remove('stop');
+    btn.innerHTML = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 13V3M4 6.5L8 2.5l4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    btn.title = '发送';
+    btn.disabled = true;
+    U.updateSendEnabled();
+  }
+};
+U.updateSendEnabled = function(){
+  C.$('send-btn').disabled = !(C.$('msg-input').value.trim() || state.pendingImages.length || state.pendingFiles.length);
+};
+U.autosize = function(){
+  var ta = C.$('msg-input');
+  ta.style.height = 'auto';
+  ta.style.height = Math.min(ta.scrollHeight, 180) + 'px';
+};
+U.renderAttachPreview = function(){
+  var wrap = C.$('attach-preview');
+  var parts = [];
+  for (var i=0;i<state.pendingImages.length;i++){
+    parts.push('<div class="att-item"><img src="'+state.pendingImages[i]+'" alt=""><button class="att-rm" data-ri="'+i+'" title="移除">×</button></div>');
+  }
+  for (var j=0;j<state.pendingFiles.length;j++){
+    parts.push('<div class="att-file"><span class="af-name">'+C.escapeHtml(state.pendingFiles[j].name)+'</span><button class="af-rm" data-fi="'+j+'" title="移除">×</button></div>');
+  }
+  wrap.innerHTML = parts.join('');
+};
+U.newChat = function(){
+  var c = { id: C.uid(), title:'新对话', createdAt:Date.now(), updatedAt:Date.now(), messages:[] };
+  state.convs.unshift(c);
+  state.currentId = c.id;
+  C.safeSet(consts.LS.cur, state.currentId);
+  App.storage.saveConvs();
+  U.renderAll();
+  C.$('msg-input').focus();
+};
+U.switchConv = function(id){
+  if (id === state.currentId) return;
+  if (state.streaming && state.activeAbort){ state.activeAbort.abort(); U.toast('已停止上一对话的生成'); }
+  state.currentId = id;
+  C.safeSet(consts.LS.cur, id);
+  U.renderAll();
+  U.scrollToBottom(true);
+};
+U.deleteConv = function(id){
+  if (state.streaming && App.storage.getConv(id) === App.storage.currentConv() && state.activeAbort) state.activeAbort.abort();
+  state.convs = state.convs.filter(function(c){ return c.id !== id; });
+  if (state.currentId === id){
+    state.currentId = state.convs.length ? state.convs[0].id : null;
+    C.safeSet(consts.LS.cur, state.currentId || '');
+  }
+  App.storage.saveConvs();
+  U.renderAll();
+};
+U.clearConv = function(){
+  var c = App.storage.currentConv();
+  if (!c) return;
+  if (state.streaming && state.activeAbort) state.activeAbort.abort();
+  c.messages = [];
+  c.title = '新对话';
+  c.updatedAt = Date.now();
+  App.storage.saveConvs();
+  U.renderAll();
+  U.toast('已清空上下文（AI 要求与设置不变）');
+};
+U.withdrawMessage = function(id){
+  var c = App.storage.currentConv();
+  if (!c) return;
+  var idx = -1;
+  for (var i=0;i<c.messages.length;i++) if (c.messages[i].id === id){ idx = i; break; }
+  if (idx < 0) return;
+  if (state.streaming && state.activeAbort) state.activeAbort.abort();
+  c.messages = c.messages.slice(0, idx);
+  if (!c.messages.length) c.title = '新对话';
+  c.updatedAt = Date.now();
+  App.storage.saveConvs();
+  U.renderAll();
+};
+U.copyMessage = function(id){
+  var c = App.storage.currentConv();
+  if (!c) return;
+  for (var i=0;i<c.messages.length;i++){
+    if (c.messages[i].id === id){
+      var t = c.messages[i].content || '';
+      if (navigator.clipboard && navigator.clipboard.writeText){
+        navigator.clipboard.writeText(t).then(function(){ U.toast('已复制'); }, function(){ U.fallbackCopy(t); });
+      } else U.fallbackCopy(t);
+      return;
+    }
+  }
+};
+U.fallbackCopy = function(t){
+  var ta = document.createElement('textarea');
+  ta.value = t;
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); U.toast('已复制'); } catch(e){ U.toast('复制失败'); }
+  document.body.removeChild(ta);
+};
+U.armAction = function(kind, id, btn, onFire){
+  if (state.armedAction && state.armedAction.kind === kind && state.armedAction.id === id){
+    clearTimeout(state.armedAction.timer);
+    state.armedAction = null;
+    btn.classList.remove('armed');
+    onFire();
+    return;
+  }
+  if (state.armedAction) clearTimeout(state.armedAction.timer);
+  state.armedAction = { kind:kind, id:id, timer:setTimeout(function(){
+    if (state.armedAction && state.armedAction.kind === kind && state.armedAction.id === id){
+      btn.classList.remove('armed');
+      state.armedAction = null;
+    }
+  }, 3000) };
+  btn.classList.add('armed');
+};
+U.toast = function(msg){
+  var wrap = C.$('toast-wrap');
+  var el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = msg;
+  wrap.appendChild(el);
+  setTimeout(function(){ el.style.opacity = '0'; el.style.transition = 'opacity .3s'; }, 2200);
+  setTimeout(function(){ if (el.parentNode) el.parentNode.removeChild(el); }, 2600);
+};
+U.openSettings = function(){
+  U.syncControls();
+  C.$('modal-mask').classList.add('show');
+};
+U.closeSettings = function(){
+  C.$('modal-mask').classList.remove('show');
+};
+U.saveSettingsFromModal = function(){
+  state.settings.apiKey = C.$('api-key-input').value.trim() || state.settings.apiKey;
+  state.settings.systemPrompt = C.$('sys-prompt-input').value;
+  App.storage.saveSettings();
+  U.closeSettings();
+  U.toast('设置已保存');
+};
+
+/* ---------- 事件绑定 ---------- */
+U.bindEvents = function(){
+  // 侧边栏
+  C.$('new-chat').addEventListener('click', U.newChat);
+  C.$('btn-settings').addEventListener('click', U.openSettings);
+  C.$('sb-close').addEventListener('click', function(){ C.$('app').classList.remove('sb-open'); });
+  C.$('menu-btn').addEventListener('click', function(){ C.$('app').classList.add('sb-open'); });
+  C.$('conv-list').addEventListener('click', function(e){
+    var item = e.target.closest('.conv-item');
+    if (!item) return;
+    if (e.target.closest('.conv-del')){
+      var id = e.target.closest('.conv-del').getAttribute('data-del');
+      U.armAction('conv', id, e.target.closest('.conv-del'), function(){ U.deleteConv(id); U.toast('对话已删除'); });
+      return;
+    }
+    U.switchConv(item.getAttribute('data-id'));
+    C.$('app').classList.remove('sb-open');
+  });
+
+  // 顶部
+  C.$('model-select').addEventListener('change', function(){
+    state.settings.model = this.value;
+    App.storage.saveSettings();
+    if (state.settings.model === 'deepseek-v4-pro' && state.pendingImages.length){
+      U.toast('注意：V4 Pro 不支持图片，发送图片时会自动切回 Flash');
+    }
+  });
+  C.$('effort-seg').addEventListener('click', function(e){
+    var b = e.target.closest('button');
+    if (!b) return;
+    state.settings.effort = b.getAttribute('data-v');
+    App.storage.saveSettings();
+    U.syncControls();
+    U.toast('思考强度：' + consts.EFFORT_LABEL[state.settings.effort]);
+  });
+  C.$('search-toggle').addEventListener('click', function(){
+    state.settings.webSearch = !state.settings.webSearch;
+    App.storage.saveSettings();
+    U.syncControls();
+    U.toast(state.settings.webSearch ? '已开启联网搜索（模型将自动搜索网页并附来源）' : '已关闭联网搜索');
+  });
+  C.$('btn-clear').addEventListener('click', function(e){
+    U.armAction('clear', 'cur', this, U.clearConv);
+  });
+  C.$('btn-del-conv').addEventListener('click', function(e){
+    var c = App.storage.currentConv();
+    if (!c) return;
+    U.armAction('delconv', c.id, this, function(){ U.deleteConv(c.id); U.toast('对话已删除'); });
+  });
+  C.$('btn-export').addEventListener('click', App.data.exportCurrentConv);
+
+  // 消息区
+  C.$('chat-inner').addEventListener('click', function(e){
+    var copyBtn = e.target.closest('[data-copy]');
+    if (copyBtn){ U.copyMessage(copyBtn.getAttribute('data-copy')); return; }
+    var wBtn = e.target.closest('[data-withdraw]');
+    if (wBtn){
+      U.armAction('withdraw', wBtn.getAttribute('data-withdraw'), wBtn, function(){
+        U.withdrawMessage(wBtn.getAttribute('data-withdraw'));
+        U.toast('已撤回');
+      });
+      return;
+    }
+    var fCard = e.target.closest('.file-card');
+    if (fCard){
+      var fb = fCard.nextElementSibling;
+      if (fb && fb.classList.contains('file-body')) fb.classList.toggle('open');
+      return;
+    }
+    var rHead = e.target.closest('.reasoning-head');
+    if (rHead){
+      var wrap = rHead.closest('.reasoning');
+      wrap.classList.toggle('open');
+      var t = rHead.querySelector('.r-title');
+      if (t && t.textContent === '思考过程'){
+        // 保持标题不变
+      }
+      return;
+    }
+    var codeBtn = e.target.closest('.code-copy');
+    if (codeBtn){
+      var code = codeBtn.closest('.codeblock').querySelector('code');
+      if (navigator.clipboard && navigator.clipboard.writeText){
+        navigator.clipboard.writeText(code.textContent).then(function(){ U.toast('代码已复制'); }, function(){ U.fallbackCopy(code.textContent); });
+      } else U.fallbackCopy(code.textContent);
+      return;
+    }
+    var img = e.target.closest('.msg-imgs img');
+    if (img){
+      C.$('lightbox-img').src = img.getAttribute('data-full') || img.src;
+      C.$('lightbox').classList.add('show');
+    }
+  });
+  C.$('lightbox').addEventListener('click', function(){ this.classList.remove('show'); });
+
+  // 滚动
+  C.$('chat-scroll').addEventListener('scroll', function(){
+    state.userPinned = !U.nearBottom();
+    C.$('to-bottom').style.display = state.userPinned ? 'block' : 'none';
+  });
+  C.$('to-bottom').addEventListener('click', function(){ U.scrollToBottom(true); });
+
+  // 输入
+  var ta = C.$('msg-input');
+  ta.addEventListener('input', function(){ U.autosize(); U.updateSendEnabled(); });
+  ta.addEventListener('keydown', function(e){
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing){
+      e.preventDefault();
+      if (state.streaming) return;
+      App.chat.sendMessage();
+    }
+  });
+  ta.addEventListener('paste', function(e){
+    var items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    var files = [];
+    for (var i=0;i<items.length;i++){
+      if (items[i].type && items[i].type.indexOf('image/') === 0){
+        var f = items[i].getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length){ e.preventDefault(); App.attach.addAttachments(files); }
+  });
+  C.$('send-btn').addEventListener('click', function(){
+    if (state.streaming){
+      if (state.activeAbort) state.activeAbort.abort();
+      return;
+    }
+    App.chat.sendMessage();
+  });
+  C.$('attach-btn').addEventListener('click', function(){ C.$('file-input').click(); });
+  C.$('file-input').addEventListener('change', function(){
+    App.attach.addAttachments(this.files);
+    this.value = '';
+  });
+  C.$('attach-preview').addEventListener('click', function(e){
+    var rm = e.target.closest('.att-rm');
+    if (rm){
+      state.pendingImages.splice(parseInt(rm.getAttribute('data-ri'), 10), 1);
+      U.renderAttachPreview();
+      U.updateSendEnabled();
+      return;
+    }
+    var fr = e.target.closest('.af-rm');
+    if (fr){
+      state.pendingFiles.splice(parseInt(fr.getAttribute('data-fi'), 10), 1);
+      U.renderAttachPreview();
+      U.updateSendEnabled();
+    }
+  });
+
+  // 弹窗
+  C.$('btn-modal-save').addEventListener('click', U.saveSettingsFromModal);
+  C.$('btn-modal-cancel').addEventListener('click', U.closeSettings);
+  C.$('modal-mask').addEventListener('click', function(e){ if (e.target === this) U.closeSettings(); });
+  C.$('btn-export-all').addEventListener('click', App.data.exportAll);
+  C.$('btn-import').addEventListener('click', function(){ C.$('import-input').click(); });
+  C.$('import-input').addEventListener('change', function(){
+    App.data.handleImportFile(this.files && this.files[0]);
+    this.value = '';
+  });
+  C.$('btn-wipe').addEventListener('click', function(e){
+    U.armAction('wipe', 'all', this, function(){
+      state.convs = [];
+      state.currentId = null;
+      C.safeSet(consts.LS.convs, '[]');
+      C.safeSet(consts.LS.cur, '');
+      U.renderAll();
+      U.toast('已清空所有对话记录');
+    });
+  });
+  document.addEventListener('keydown', function(e){
+    if (e.key === 'Escape') U.closeSettings();
+  });
+};
+
+/* ---------- 启动 ---------- */
+U.init = function(){
+  U.bindEvents();
+  App.storage.ensureConv();
+  U.syncControls();
+  U.renderAll();
+  U.autosize();
+  U.updateBusyUI();
+  U.scrollToBottom(true);
+};
+})();
