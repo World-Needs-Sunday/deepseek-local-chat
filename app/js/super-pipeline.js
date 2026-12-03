@@ -243,8 +243,9 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
       reqRes = { content: asst.super.artifacts.req || '', usage: null };
     } else {
       setStage(0, 'running', 1);
-      var reqSys = env + '\n\n你是需求分析专家。请根据用户的问题' + (hasImages ? '（可能包含图片，请结合图片内容）' : '') + '推测用户的真实需求与深层意图，输出《需求评价报告》，包含：\n1. 核心需求\n2. 隐含需求\n3. 成功标准（尽量具体、可验证；优先给出可在代码层面自检或逻辑推理验证的标准，例如无报错、逻辑正确、含自测用例、静态检查通过，不要依赖真实设备实测、性能录制、截图等无法自动执行的验证）\n4. 约束与边界\n5. 期望输出形式。\n只输出报告本身，不要执行任务。';
-      reqRes = await App.api.superStageCall([{ role:'system', content: reqSys }, { role:'user', content: S.userContentBlocks(userMsg, true) }], { model: S.superStageModel('req', hasImages), stageId: 'req', signal: ctrl.signal });
+      var reqSys = env + '\n\n你是需求分析专家。请根据用户的问题' + (hasImages ? '（可能包含图片，请结合图片内容）' : '') + '推测用户的真实需求与深层意图，输出《需求评价报告》，包含：\n1. 核心需求\n2. 隐含需求\n3. 成功标准（尽量具体、可验证；优先给出可在代码层面自检或逻辑推理验证的标准，例如无报错、逻辑正确、含自测用例、静态检查通过，不要依赖真实设备实测、性能录制、截图等无法自动执行的验证）\n4. 约束与边界\n5. 期望输出形式。\n若问题中包含【用户调研问答】段落，请把其中的关键信息整合进《需求评价报告》各节，确保报告贴合用户真实意图。\n只输出报告本身，不要执行任务。';
+      var reqBlocks = App.research.injectIntoReqBlocks(S.userContentBlocks(userMsg, true), App.research.researchUserText(asst));
+      reqRes = await App.api.superStageCall([{ role:'system', content: reqSys }, { role:'user', content: reqBlocks }], { model: S.superStageModel('req', hasImages), stageId: 'req', signal: ctrl.signal });
       setArtifact('req', reqRes.content); addUsage(reqRes.usage); setStage(0, 'done');
     }
 

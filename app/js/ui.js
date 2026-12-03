@@ -381,6 +381,91 @@ U.openSettings = function(){
   U.syncControls();
   C.$('modal-mask').classList.add('show');
 };
+/* ---------- 超级思考启动前的用户调研 ---------- */
+U.renderResearchLoading = function(){
+  C.$('research-box').innerHTML = '<h3>开始前，先了解一下你的需求</h3><div class="rq-loading">正在生成针对性问题……</div>';
+  C.$('research-mask').classList.add('show');
+};
+U.renderResearchModal = function(questions, isRound2){
+  var html = '<h3>' + (isRound2 ? '追问（第二轮，回答或跳过均可）' : '开始前，先了解一下你的需求') + '</h3>'
+    + '<div class="rq-hint">回答会整合进需求分析报告，让结果更贴合你的意图；不想回答可点「跳过」。</div>'
+    + '<div id="research-qs">'
+    + questions.map(function(q, i){ return '<div class="rq-item"><div class="rq-q">' + (i+1) + '. ' + C.escapeHtml(q) + '</div><textarea class="rq-input" rows="2" placeholder="你的回答（可留空）"></textarea></div>'; }).join('')
+    + '</div>'
+    + '<div id="research-actions"><button class="btn" id="research-skip">跳过' + (isRound2 ? '追问' : '调研') + '，直接开始</button><button class="btn primary" id="research-start">' + (isRound2 ? '提交并开始生成' : '开始生成') + '</button></div>';
+  C.$('research-box').innerHTML = html;
+  C.$('research-mask').classList.add('show');
+  var last = C.$('research-qs').lastElementChild;
+  if (last && last.querySelector('.rq-input')) last.querySelector('.rq-input').focus();
+};
+// 调研编排：返回 Promise<answers|null>（answers 为问答数组；用户停止时 reject AbortError）
+U.runUserResearch = function(userMsg, asst, signal){
+  return new Promise(function(resolve, reject){
+    var rs = asst.super.research;
+    var effort = asst.super.effort || C.state.settings.effort;
+    var userText = App.super.userTextOf(userMsg);
+    var allAnswers = [];
+    var aborted = false;
+    function close(){
+      C.$('research-mask').classList.remove('show');
+      if (signal) signal.removeEventListener('abort', onAbort);
+    }
+    function finish(answers){
+      rs.phase = 'done';   // 调研结束（回答或跳过）：头部文案切回"运行中"
+      close();
+      if (aborted){ reject(new DOMException('aborted', 'AbortError')); return; }
+      resolve(answers);
+    }
+    function onAbort(){
+      aborted = true;
+      close();
+      reject(new DOMException('aborted', 'AbortError'));
+    }
+    if (signal){
+      if (signal.aborted){ resolve([]); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    function collectRound(questions){
+      var inputs = document.querySelectorAll('#research-qs .rq-input');
+      for (var i=0;i<inputs.length;i++){
+        var a = inputs[i].value.trim();
+        allAnswers.push({ q: questions[i], a: a });
+      }
+      rs.answers = allAnswers.slice();
+      C.$('research-mask').classList.remove('show');
+    }
+    function showRound(questions, round){
+      U.renderResearchModal(questions, round === 2);
+      C.$('research-start').onclick = function(){
+        collectRound(questions);
+        if (aborted){ finish(null); return; }
+        if (round === 1 && effort === 'max'){
+          // max 档：基于第一轮回答追问第二轮
+          U.renderResearchLoading();
+          App.research.genQuestions(userText, allAnswers, 2, signal).then(function(r2){
+            if (aborted){ finish(null); return; }
+            if (r2 && r2.questions && r2.questions.length) showRound(r2.questions, 2);
+            else finish(allAnswers);
+          }).catch(function(){ if (!aborted) finish(allAnswers); });
+          return;
+        }
+        finish(allAnswers);
+      };
+      C.$('research-skip').onclick = function(){
+        // 跳过：保留已答部分（第一轮答过则保留，第二轮跳过不影响已收集答案）
+        rs.answers = allAnswers.slice();
+        if (aborted){ finish(null); return; }
+        finish(allAnswers);
+      };
+    }
+    U.renderResearchLoading();
+    App.research.genQuestions(userText, null, 1, signal).then(function(r1){
+      if (aborted){ finish(null); return; }
+      if (!r1 || !r1.questions || !r1.questions.length){ finish([]); return; }   // 生成失败 → 跳过调研直接开始
+      showRound(r1.questions, 1);
+    }).catch(function(){ if (!aborted) finish([]); });
+  });
+};
 U.closeSettings = function(){
   C.$('modal-mask').classList.remove('show');
 };

@@ -57,7 +57,8 @@ H.sendMessage = async function(){
     asst.super = {
       stages: consts.SUPER_STAGES.map(function(s){ return { name: s.name, status: 'pending', tries: 0, model: s.model }; }),
       artifacts: {},
-      flow: { nodes: [] }
+      flow: { nodes: [] },
+      research: { questions: [], answers: [], phase: 'asking' }   // 启动前用户调研（phase: asking/done，可跳过，随检查点持久化）
     };
   }
   conv.messages.push(asst);
@@ -73,6 +74,10 @@ H.sendMessage = async function(){
 
   if (superMode){
     try {
+      // 启动前用户调研：AI 动态生成澄清问题（high 单轮 / max 两轮），可跳过；
+      // 答案注入需求分析阶段，确保报告贴合用户意图。生成失败自动跳过，不阻塞。
+      var answers = await App.ui.runUserResearch(userMsg, asst, ctrl.signal);
+      if (answers) asst.super.research.answers = answers;
       await App.super.runSuperPipeline(conv, userMsg, asst, ctrl);
     } catch(e){
       H.handleSendError(e, conv, asst);

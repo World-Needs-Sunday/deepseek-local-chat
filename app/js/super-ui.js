@@ -81,7 +81,11 @@ U.updateSuperUI = function(m){
   if (App.ui.nearBottom()) App.ui.scrollToBottom(false);
 };
 U.superHeadHTML = function(m){
-  if (m.status === 'streaming') return '<span class="sdot run"></span>超级思考流水线运行中（约 1~3 分钟）';
+  if (m.status === 'streaming'){
+    var rs = m.super && m.super.research;
+    if (rs && rs.phase !== 'done' && !(rs.answers && rs.answers.length)) return '<span class="sdot run"></span>正在了解需求（回答弹窗问题或跳过）';
+    return '<span class="sdot run"></span>超级思考流水线运行中（约 1~3 分钟）';
+  }
   if (m.super && m.super.stopSummary){
     var first = String(m.super.stopSummary).split('\n')[0];
     return '<span class="sdot stop"></span>' + C.escapeHtml(first);

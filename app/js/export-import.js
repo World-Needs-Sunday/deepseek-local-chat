@@ -179,7 +179,12 @@ D.importConvsFromJSON = function(text){
             effort: (typeof m.super.effort === 'string') ? m.super.effort : '',
             totalMs: (typeof m.super.totalMs === 'number') ? m.super.totalMs : 0,
             startedAt: (typeof m.super.startedAt === 'number') ? m.super.startedAt : 0,
-            stopSummary: (typeof m.super.stopSummary === 'string') ? m.super.stopSummary : null
+            stopSummary: (typeof m.super.stopSummary === 'string') ? m.super.stopSummary : null,
+            research: (m.super.research && typeof m.super.research === 'object') ? {
+              questions: Array.isArray(m.super.research.questions) ? m.super.research.questions : [],
+              answers: Array.isArray(m.super.research.answers) ? m.super.research.answers : [],
+              phase: (typeof m.super.research.phase === 'string') ? m.super.research.phase : 'done'
+            } : null
           };
         }
         nm.status = 'done';
