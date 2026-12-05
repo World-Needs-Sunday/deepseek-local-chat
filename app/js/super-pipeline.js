@@ -61,7 +61,7 @@ S.fallbackPlan = function(){
     title: '（方案解析失败，按整体任务处理）',
     overview: '',
     flowchart: '整体任务 → 内容整合 → 整体验收 → 输出',
-    modules: [{ name:'整体任务', goal:'', accept:'满足《需求评价报告》的成功标准', points:'' }],
+    modules: [{ name:'整体任务', goal:'', accept:'满足《需求评价报告》的成功标准', points:'', importance: 1 }],
     integration: { goal:'整理成完整成品', accept:'内容完整、格式统一、满足需求报告' },
     final_check: { accept:'满足《需求评价报告》的成功标准' }
   };
@@ -130,28 +130,70 @@ S.userTextOf = function(m){
   var bs = S.userContentBlocks(m, false);
   return (bs.length && bs[0].type === 'text') ? bs[0].text : (m.content || '');
 };
-S.parseScoreJson = function(text, threshold){
+// 基础分下限：首轮 high 85 / max 95，每重试一轮降 8 分，保底 60
+S.scoringFloor = function(effort, attempt){
+  var init = consts.SCORING.FLOOR_INIT[effort === 'max' ? 'max' : 'high'];
+  return Math.max(consts.SCORING.FLOOR_FLOOR, init - (attempt - 1) * consts.SCORING.FLOOR_DECAY);
+};
+// 附加分权重（按模块重要程度：1 核心 / 2 一般 / 3 次要）
+S.extraWeight = function(importance){
+  return consts.SCORING.EXTRA_W[importance] || consts.SCORING.EXTRA_W[2];
+};
+S.parseScoreJson = function(text, threshold, w){
   var t = String(text || '').replace(/^```(json)?\s*/,'').replace(/```\s*$/,'').trim();
+  w = (typeof w === 'number') ? w : 0.30;
   try {
     var o = JSON.parse(t);
-    if (o && typeof o.score === 'number'){
-      var passVal = (typeof o.pass === 'boolean') ? o.pass : (o.score >= threshold);
-      var issues = Array.isArray(o.issues) ? o.issues.filter(function(x){ return x && (x.point || x.suggestion); }) : [];
-      var reason = o.summary || o.reason || '';
+    // 新结构：双维评分（基础分一票否决 + 附加分加权）
+    if (o && typeof o.baseScore === 'number'){
+      var extra = (typeof o.extraScore === 'number') ? o.extraScore : 0;
+      var score = Math.round(o.baseScore * (1 - w) + extra * w);
+      var pass = o.basePass === true || o.baseScore >= threshold;
+      var issues = Array.isArray(o.baseIssues) ? o.baseIssues.filter(function(x){ return x && (x.point || x.suggestion); }) : [];
+      if (!pass && !issues.length){
+        issues = [{ point: '基础功能未达标（基础分 ' + o.baseScore + ' 低于本轮下限 ' + threshold + '）', suggestion: (o.summary || '') }];
+      }
+      var reason = o.summary || '';
+      if (o.extraComment) reason = (reason ? reason + '\n' : '') + '附加分点评：' + o.extraComment;
       if (issues.length){
         var parts = issues.map(function(x){
           return '- ' + (x.point || '') + (x.suggestion ? '（建议：' + x.suggestion + '）' : '');
         });
         reason = (reason ? reason + '\n' : '') + parts.join('\n');
       }
-      return { score: o.score, pass: passVal, reason: reason, issues: issues };
+      return { baseScore: o.baseScore, basePass: pass, extraScore: extra, extraComment: o.extraComment || '',
+               cont: o.continue !== false, contReason: o.continueReason || '',
+               score: score, pass: pass, reason: reason, issues: issues };
+    }
+    // 旧结构兼容：score/pass/issues（旧检查点数据恢复）
+    if (o && typeof o.score === 'number'){
+      var passVal = (typeof o.pass === 'boolean') ? o.pass : (o.score >= threshold);
+      var oldIssues = Array.isArray(o.issues) ? o.issues.filter(function(x){ return x && (x.point || x.suggestion); }) : [];
+      var oldReason = o.summary || o.reason || '';
+      if (oldIssues.length){
+        var oldParts = oldIssues.map(function(x){
+          return '- ' + (x.point || '') + (x.suggestion ? '（建议：' + x.suggestion + '）' : '');
+        });
+        oldReason = (oldReason ? oldReason + '\n' : '') + oldParts.join('\n');
+      }
+      return { baseScore: o.score, basePass: passVal, extraScore: 0, extraComment: '',
+               cont: true, contReason: '',
+               score: o.score, pass: passVal, reason: oldReason, issues: oldIssues };
     }
   } catch(e){}
-  var m = t.match(/"score"\s*:\s*(\d+)/);
+  var m = t.match(/"baseScore"\s*:\s*(\d+)/);
   if (m){
-    var p = t.match(/"pass"\s*:\s*(true|false)/);
+    var p = t.match(/"basePass"\s*:\s*(true|false)/);
     var pass = p ? p[1] === 'true' : (+m[1] >= threshold);
-    return { score: +m[1], pass: pass, reason: t.slice(0, 200), issues: [] };
+    return { baseScore: +m[1], basePass: pass, extraScore: 0, extraComment: '', cont: true, contReason: '',
+             score: +m[1], pass: pass, reason: t.slice(0, 200), issues: [] };
+  }
+  var m2 = t.match(/"score"\s*:\s*(\d+)/);   // 旧格式乱文本兜底
+  if (m2){
+    var p2 = t.match(/"pass"\s*:\s*(true|false)/);
+    var pass2 = p2 ? p2[1] === 'true' : (+m2[1] >= threshold);
+    return { baseScore: +m2[1], basePass: pass2, extraScore: 0, extraComment: '', cont: true, contReason: '',
+             score: +m2[1], pass: pass2, reason: t.slice(0, 200), issues: [] };
   }
   return null;
 };
@@ -208,8 +250,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
   opts = opts || {};
   var resume = !!opts.resume;
   var effort = (resume && asst.super && asst.super.effort) ? asst.super.effort : state.settings.effort;  // 恢复沿用中断时的档位
-  var maxRetry = effort === 'max' ? 3 : 2;
-  var threshold = effort === 'max' ? 80 : 70;
+  var maxRetry = consts.SCORING.RETRY_MAX[effort === 'max' ? 'max' : 'high'];  // high 8 轮 / max 16 轮（动态评判，不硬走满）
   var deepRounds = effort === 'max' ? 2 : 1;
   var hasImages = !!(userMsg.images && userMsg.images.length);
   var ctx = {
@@ -294,7 +335,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
     } else {
       for (var t = 1; t <= maxRetry + 1; t++){
         setStage(2, t > 1 ? 'retry' : 'running', t);
-        var pSys = env + '\n\n你是方案架构师。基于《需求评价报告》与检索摘要，制定一份执行方案，输出 JSON 对象（不要输出其他内容）：\n{"title":"方案标题","overview":"一句话概述","flowchart":"文字流程：模块一 → 模块二 → … → 内容整合 → 整体验收 → 输出","modules":[{"name":"模块名称","goal":"模块目标","accept":"模块验收标准","points":"内容要点"}],"integration":{"goal":"整合目标","accept":"整合验收标准"},"final_check":{"accept":"整体验收标准"}}\n要求：把任务拆分为 2~6 个可独立验收的模块，按执行顺序排列；长任务必须拆分，简单任务可只分 1 个模块；每个模块的验收标准必须具体且可在纯代码层面自检或逻辑推理验证（如无 console 报错、逻辑正确、含自测用例、静态检查通过、参数一致性），不得把真实设备实测、性能录制、截图、长时间运行观察等无法自动执行的验证作为硬性验收项（可作为可选建议）。';
+        var pSys = env + '\n\n你是方案架构师。基于《需求评价报告》与检索摘要，制定一份执行方案，输出 JSON 对象（不要输出其他内容）：\n{"title":"方案标题","overview":"一句话概述","flowchart":"文字流程：模块一 → 模块二 → … → 内容整合 → 整体验收 → 输出","modules":[{"name":"模块名称","goal":"模块目标","accept":"模块验收标准","points":"内容要点","importance":1}],"integration":{"goal":"整合目标","accept":"整合验收标准"},"final_check":{"accept":"整体验收标准"}}\n要求：把任务拆分为 2~6 个可独立验收的模块，按执行顺序排列；长任务必须拆分，简单任务可只分 1 个模块；importance 为该模块的重要程度——1=核心功能（必须做好）、2=一般、3=次要/附加功能；每个模块的验收标准必须具体且可在纯代码层面自检或逻辑推理验证（如无 console 报错、逻辑正确、含自测用例、静态检查通过、参数一致性），不得把真实设备实测、性能录制、截图、长时间运行观察等无法自动执行的验证作为硬性验收项（可作为可选建议）。';
         var pUser = '《需求评价报告》：\n' + reqRes.content + '\n\n检索摘要：\n' + (asst.super.artifacts.search1 || '（无）')
           + (planPrevText ? '\n\n' + S.revisionPack(planPrevText, planIssues, null) : '');
         var planRes = await App.api.superStageCall([{ role:'system', content: pSys }, { role:'user', content: pUser }], { model: S.superStageModel('plan', hasImages), json: true, effort: effort, stageId: 'plan', signal: ctrl.signal, applyMaxTokens: false });
@@ -303,19 +344,21 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
         setArtifact('plan', S.planSummaryText(pj)); addUsage(planRes.usage);
         setStage(2, 'done');
         setStage(3, 'running', t);
-        var scSys = env + '\n\n你是方案评审员。对照《需求评价报告》评审执行方案，输出 JSON 对象：{"score": 0到100的整数,"pass": true或false,"issues": [{"point": "问题点","suggestion": "修改建议"}],"summary": "总体简评"}。评审维度：模块拆分是否合理、验收标准是否可验证、流程是否完整、是否满足需求报告。';
+        var scSys = env + '\n\n你是方案评审员。对照《需求评价报告》评审执行方案，输出 JSON 对象：\n{"baseScore": 0到100整数,"basePass": true或false,"baseIssues": [{"point": "基础问题点","suggestion": "修改建议"}],"extraScore": 0到100整数,"extraComment": "附加分点评（舒适度与细节）","continue": true或false,"continueReason": "是否值得继续整改及理由","summary": "总体简评"}\n评审规则：baseScore 只评基础达标情况——方案是否满足需求报告的核心要求、模块拆分是否合理、验收标准是否可验证、流程是否完整（不受附加分影响，基础未达标即使附加分满分也不能通过）；extraScore 评方案的舒适度与细节（流程优化、风险预案、可维护性等）；continue 综合判断是否值得继续整改——考虑方案的重要程度、基础分距达标差距与改进空间，改进空间不大时应尽早建议停止。';
         var scRes = null, scoreCallErr = '';
         try {
           scRes = await App.api.superStageCall([{ role:'system', content: scSys }, { role:'user', content: '《需求评价报告》：\n' + reqRes.content + '\n\n执行方案：\n' + planRes.content }], { model: 'deepseek-flash', json: true, effort: 'low', stageId: 'planScore', signal: ctrl.signal, applyMaxTokens: false });
         } catch(e){ if (App.api.isUserAbort(e)) throw e; scoreCallErr = (e && e.message) || '评分调用失败'; }
         addUsage(scRes && scRes.usage);
-        var p = S.parseScoreJson(scRes ? scRes.content : '', threshold);
-        if (!p) p = { score: 0, pass: false, reason: scoreCallErr || '（评分解析失败，按未通过处理）', issues: [] };
-        planScores.push('第' + t + '次：得分 ' + p.score + (p.pass ? '，通过' : '，未通过') + (p.reason ? '\n—— ' + p.reason : ''));
+        var pFloor = S.scoringFloor(effort, t);
+        var p = S.parseScoreJson(scRes ? scRes.content : '', pFloor, 0.30);
+        if (!p) p = { baseScore: 0, basePass: false, extraScore: 0, cont: true, score: 0, pass: false, reason: scoreCallErr || '（评分解析失败，按未通过处理）', issues: [] };
+        planScores.push('第' + t + '次：基础分 ' + p.baseScore + ' / 附加分 ' + (p.extraScore || 0) + '（综合 ' + p.score + '，本轮下限 ' + pFloor + '）' + (p.pass ? '，通过' : '，未通过') + (p.reason ? '\n—— ' + p.reason : ''));
         setArtifact('planScores', planScores);
         if (p.score > bestPlan.score) bestPlan = { pj: pj, text: planPrevText, score: p.score, issues: p.issues || [], reason: p.reason || '' };
         setStage(3, 'done');
         if (p.pass || t > maxRetry) break;
+        if (p.cont === false){ planScores.push('评审建议停止整改：' + (p.contReason || '改进空间不足')); break; }
         planIssues = (p.issues && p.issues.length) ? p.issues : [{ point: p.reason || '方案需改进', suggestion: '' }];
       }
       planJson = bestPlan.pj;
@@ -386,6 +429,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
       var bestMod = { content:'', score:-1, issues:[], reason:'' };
       var modPrev = '', modIssues = null;
       var modScores = [];
+      var prevBase = -1, stallCount = 0;
       for (var mt = 1; mt <= maxRetry + 1; mt++){
         if (mt > 1){
           asst.super.flow.nodes[mi].status = 'retry'; asst.super.flow.nodes[mi].tries = mt;
@@ -408,24 +452,32 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
         modPrev = dRes.content; addUsage(dRes.usage);
         setStage(6, 'done');
         setStage(7, 'running', mt);
-        var cSys = env + '\n\n你是模块评审员。对照该模块的验收标准评审模块产出，输出 JSON 对象：{"score": 0到100的整数,"pass": true或false,"issues": [{"point": "问题点","suggestion": "修改建议"}],"summary": "总体简评"}。评审维度：满足模块目标与验收标准、内容准确、排版清晰；同时检查是否相对用户原始材料或前序模块引入了回退（如原功能被破坏、参数被改坏），有回退必须列为问题。';
+        var imp = (typeof md.importance === 'number') ? md.importance : 1;
+        var cSys = env + '\n\n你是模块评审员。对照该模块的验收标准评审模块产出，输出 JSON 对象：\n{"baseScore": 0到100整数,"basePass": true或false,"baseIssues": [{"point": "基础问题点","suggestion": "修改建议"}],"extraScore": 0到100整数,"extraComment": "附加分点评（舒适度与细节）","continue": true或false,"continueReason": "是否值得继续整改及理由","summary": "总体简评"}\n评审规则：该模块重要程度为 ' + imp + '（1=核心/2=一般/3=次要）。baseScore 只评基础达标情况——是否满足模块目标与验收标准、内容准确（不受附加分影响，基础未达标即使附加分满分也不能通过）；同时检查是否相对用户原始材料或前序模块引入了回退（如原功能被破坏、参数被改坏），有回退必须列为基础问题。extraScore 评舒适度与细节（健壮性、边界处理、排版、可维护性等）。continue 综合判断是否值得继续整改——重要程度越高越值得继续，基础分距达标差距大且有明确改进方向时继续，改进空间不大或已基本完善时尽早建议停止。';
         var modSmoke = App.smoke.isFullHtml(dRes.content) ? await App.smoke.runHtmlSmoke(dRes.content) : null;
         var cRes = null, cScoreErr = '';
         try {
           cRes = await App.api.superStageCall([{ role:'system', content: cSys }, { role:'user', content: '【模块】\n' + (md.name || '') + '\n目标：' + (md.goal || '') + '\n验收标准：' + (md.accept || '') + '\n\n' + (handoffText ? handoffText + '\n\n' : '') + '【模块产出】\n' + dRes.content + '\n\n' + App.smoke.smokeReportText(modSmoke) }], { model: 'deepseek-flash', json: true, effort: 'low', stageId: 'score', signal: ctrl.signal, applyMaxTokens: false });
         } catch(e){ if (App.api.isUserAbort(e)) throw e; cScoreErr = (e && e.message) || '评分调用失败'; }
         addUsage(cRes && cRes.usage);
-        var cp = S.parseScoreJson(cRes ? cRes.content : '', threshold);
-        if (!cp) cp = { score: 0, pass: false, reason: cScoreErr || '（评分解析失败，按未通过处理）', issues: [] };
-        modScores.push('第' + mt + '次：得分 ' + cp.score + (cp.pass ? '，通过' : '，未通过') + (cp.reason ? '\n—— ' + cp.reason : ''));
-        if (cp.score > bestMod.score) bestMod = { content: dRes.content, score: cp.score, issues: cp.issues || [], reason: cp.reason || '' };
+        var cFloor = S.scoringFloor(effort, mt);
+        var cp = S.parseScoreJson(cRes ? cRes.content : '', cFloor, S.extraWeight(imp));
+        if (!cp) cp = { baseScore: 0, basePass: false, extraScore: 0, cont: true, score: 0, pass: false, reason: cScoreErr || '（评分解析失败，按未通过处理）', issues: [] };
+        modScores.push('第' + mt + '次：基础分 ' + cp.baseScore + ' / 附加分 ' + (cp.extraScore || 0) + '（综合 ' + cp.score + '，本轮下限 ' + cFloor + '）' + (cp.pass ? '，通过' : '，未通过') + (cp.reason ? '\n—— ' + cp.reason : ''));
+        if (cp.score > bestMod.score) bestMod = { content: dRes.content, score: cp.score, issues: cp.issues || [], reason: cp.reason || '', baseScore: cp.baseScore, extraScore: cp.extraScore, pass: cp.pass };
         setStage(7, 'done');
         if (cp.pass || mt > maxRetry) break;
+        if (cp.cont === false){ modScores.push('评审建议停止整改：' + (cp.contReason || '改进空间不足')); break; }
+        if (typeof cp.baseScore === 'number'){
+          if (cp.baseScore <= prevBase){ stallCount++; } else { stallCount = 0; }
+          prevBase = cp.baseScore;
+        }
+        if (stallCount >= 2){ modScores.push('连续 2 轮基础分无提升，停止整改（接受当前最优版）'); break; }
         modIssues = (cp.issues && cp.issues.length) ? cp.issues : [{ point: cp.reason || '需改进', suggestion: '' }];
       }
-      var modPassed = bestMod.score >= threshold;
+      var modPassed = bestMod.pass === true;
       asst.super.flow.nodes[mi].status = modPassed ? 'done' : 'warn';
-      modResults.push({ name: md.name || ('模块' + (mi+1)), goal: md.goal || '', accept: md.accept || '', content: bestMod.content, score: bestMod.score, scores: modScores, passed: modPassed });
+      modResults.push({ name: md.name || ('模块' + (mi+1)), goal: md.goal || '', accept: md.accept || '', content: bestMod.content, score: bestMod.score, baseScore: bestMod.baseScore || 0, extraScore: bestMod.extraScore || 0, scores: modScores, passed: modPassed });
       setArtifact('modules', modResults);
       handoffText = S.buildModuleHandoff(modResults);
       App.superUi.updateSuperUI(asst);
@@ -436,6 +488,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
     var bestInteg = { content:'', score:-1, issues:[], reason:'' };
     var integPrev = '', integIssues = null;
     var finalScores = [];
+    var prevBase2 = -1, stallCount2 = 0;
     var modsText = modResults.map(function(r){ return '【' + r.name + '】\n' + r.content; }).join('\n\n');
     var integDone = phaseDone(8) && phaseDone(9) && !!asst.super.artifacts.integration;
     if (!integDone){
@@ -457,7 +510,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
         setStage(8, 'done');
         setStage(9, 'running', it);
         asst.super.flow.nodes[integIdx + 1].status = 'running'; asst.super.flow.nodes[integIdx + 1].tries = it;
-        var fcSys = env + '\n\n你是整体验收评审员。对照《需求评价报告》与整体验收标准评审整合成品，输出 JSON 对象：{"score": 0到100的整数,"pass": true或false,"issues": [{"point": "问题点","suggestion": "修改建议"}],"summary": "总体简评"}。评审维度：内容完整准确、各模块衔接自然、排版清晰、达到整体验收标准；同时对照用户原始材料检查核心行为是否被改坏（如关键参数、核心功能回退），有回退必须列为问题。';
+        var fcSys = env + '\n\n你是整体验收评审员。对照《需求评价报告》与整体验收标准评审整合成品，输出 JSON 对象：\n{"baseScore": 0到100整数,"basePass": true或false,"baseIssues": [{"point": "基础问题点","suggestion": "修改建议"}],"extraScore": 0到100整数,"extraComment": "附加分点评（舒适度与细节）","continue": true或false,"continueReason": "是否值得继续整改及理由","summary": "总体简评"}\n评审规则：baseScore 只评基础达标情况——内容完整准确、各模块衔接自然、达到整体验收标准（不受附加分影响，基础未达标即使附加分满分也不能通过）；同时对照用户原始材料检查核心行为是否被改坏（如关键参数、核心功能回退），有回退必须列为基础问题。extraScore 评舒适度与细节。continue 综合判断是否值得继续整改——考虑整体成品的重要程度、距达标差距与改进空间，改进空间不大时尽早建议停止。';
         var integSmoke = App.smoke.isFullHtml(integRes.content) ? await App.smoke.runHtmlSmoke(integRes.content) : null;
         setArtifact('smoke', App.smoke.smokeReportText(integSmoke));
         var fcRes = null, fcErr = '';
@@ -465,20 +518,27 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
           fcRes = await App.api.superStageCall([{ role:'system', content: fcSys }, { role:'user', content: '《需求评价报告》：\n' + reqRes.content + '\n\n整体验收标准：\n' + ((planJson.final_check && planJson.final_check.accept) || '') + '\n\n【用户原始材料前 20000 字符】（用于检查回退）\n' + C.truncText(userMat, 20000) + '\n\n整合成品：\n' + integRes.content + '\n\n' + App.smoke.smokeReportText(integSmoke) }], { model: 'deepseek-flash', json: true, effort: 'low', stageId: 'finalCheck', signal: ctrl.signal, applyMaxTokens: false });
         } catch(e){ if (App.api.isUserAbort(e)) throw e; fcErr = (e && e.message) || '评分调用失败'; }
         addUsage(fcRes && fcRes.usage);
-        var fp = S.parseScoreJson(fcRes ? fcRes.content : '', threshold);
-        if (!fp) fp = { score: 0, pass: false, reason: fcErr || '（评分解析失败，按未通过处理）', issues: [] };
-        finalScores.push('第' + it + '次：得分 ' + fp.score + (fp.pass ? '，通过' : '，未通过') + (fp.reason ? '\n—— ' + fp.reason : ''));
-        if (fp.score > bestInteg.score) bestInteg = { content: integRes.content, score: fp.score, issues: fp.issues || [], reason: fp.reason || '' };
+        var fFloor = S.scoringFloor(effort, it);
+        var fp = S.parseScoreJson(fcRes ? fcRes.content : '', fFloor, S.extraWeight(1));   // 整体验收视为核心（importance=1）
+        if (!fp) fp = { baseScore: 0, basePass: false, extraScore: 0, cont: true, score: 0, pass: false, reason: fcErr || '（评分解析失败，按未通过处理）', issues: [] };
+        finalScores.push('第' + it + '次：基础分 ' + fp.baseScore + ' / 附加分 ' + (fp.extraScore || 0) + '（综合 ' + fp.score + '，本轮下限 ' + fFloor + '）' + (fp.pass ? '，通过' : '，未通过') + (fp.reason ? '\n—— ' + fp.reason : ''));
+        if (fp.score > bestInteg.score) bestInteg = { content: integRes.content, score: fp.score, issues: fp.issues || [], reason: fp.reason || '', pass: fp.pass };
         setStage(9, 'done');
         asst.super.flow.nodes[integIdx + 1].status = 'pending';
         if (fp.pass || it > maxRetry) break;
+        if (fp.cont === false){ finalScores.push('评审建议停止整改：' + (fp.contReason || '改进空间不足')); break; }
+        if (typeof fp.baseScore === 'number'){
+          if (fp.baseScore <= prevBase2){ stallCount2++; } else { stallCount2 = 0; }
+          prevBase2 = fp.baseScore;
+        }
+        if (stallCount2 >= 2){ finalScores.push('连续 2 轮基础分无提升，停止整改（接受当前最优版）'); break; }
         integIssues = (fp.issues && fp.issues.length) ? fp.issues : [{ point: fp.reason || '需改进', suggestion: '' }];
       }
     } else {
       bestInteg = { content: asst.super.artifacts.integration, score: -1, issues: [], reason: '' };
       finalScores = Array.isArray(asst.super.artifacts.finalScores) ? asst.super.artifacts.finalScores : [];
     }
-    var integPassed = integDone ? (asst.super.flow.nodes[integIdx].status === 'done') : (bestInteg.score >= threshold);
+    var integPassed = integDone ? (asst.super.flow.nodes[integIdx].status === 'done') : (bestInteg.pass === true);
     asst.super.flow.nodes[integIdx].status = integPassed ? 'done' : 'warn';
     asst.super.flow.nodes[integIdx + 1].status = integPassed ? 'done' : 'warn';
     setArtifact('integration', bestInteg.content);
@@ -489,7 +549,12 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
     setStage(10, 'running', 1);
     asst.super.flow.nodes[integIdx + 2].status = 'running'; asst.super.flow.nodes[integIdx + 2].tries = 1;
     App.superUi.updateSuperUI(asst);
-    var iSys = env + '\n\n你是输出编辑。请把整合成品排版为最终回答：内容以整合成品为准，按《需求评价报告》检查完整性，用清晰的 Markdown 排版；成品末尾如有参考来源，请保留为"参考来源"列表。\n\n输出格式要求（必须遵守）：\n1. 使用多级标题与分点组织内容，层级清晰，禁止大段连续文字；\n2. 段落之间空行分隔，关键信息优先用列表或表格；\n3. 代码块必须注明语言；\n4. 公式按《数学公式排版规范》书写；\n5. 参考来源逐条换行列出（每条一行：序号 + 标题 + 链接），不要把网页中的表格或样式标签粘进正文；\n6. 输出前自查一遍：确认所有标题、列表、表格、代码块、公式均可正常渲染，无错乱标记。\n直接输出最终回答正文。';
+    var iSys = env + '\n\n你是输出编辑。请把整合成品排版为最终回答：内容以整合成品为准，按《需求评价报告》检查完整性，用清晰的 Markdown 排版；成品末尾如有参考来源，请保留为"参考来源"列表。\n'
+      + (function(){
+          var mt = parseInt(state.settings.maxTokens, 10);
+          return mt > 0 ? '【输出长度要求】本次回答请控制在 ' + mt + ' token 以内；优先输出完整核心内容与结论，细节、示例、格式可酌情省略。\n' : '';
+        })()
+      + '\n输出格式要求（必须遵守）：\n1. 使用多级标题与分点组织内容，层级清晰，禁止大段连续文字；\n2. 段落之间空行分隔，关键信息优先用列表或表格；\n3. 代码块必须注明语言；\n4. 公式按《数学公式排版规范》书写；\n5. 参考来源逐条换行列出（每条一行：序号 + 标题 + 链接），不要把网页中的表格或样式标签粘进正文；\n6. 输出前自查一遍：确认所有标题、列表、表格、代码块、公式均可正常渲染，无错乱标记。\n直接输出最终回答正文。';
     var iMsgs = [{ role:'system', content: iSys }, { role:'user', content: '《需求评价报告》：\n' + reqRes.content + '\n\n执行方案：\n' + planSummary + '\n\n整合成品：\n' + bestInteg.content + '\n\n来源列表：\n' + S.sourcesText(ctx.allSources.slice(0, 12)) }];
     if (hasImages) iMsgs.push({ role:'user', content: S.userContentBlocks(userMsg, true) });
     var iBody = {

@@ -486,9 +486,13 @@ U.saveSettingsFromModal = function(){
   state.settings.ctxCompressDetail = C.$('ctx-detail-input').value;
   App.storage.saveSettings();
   U.closeSettings();
-  U.toast('设置已保存');
+  if (state.settings.maxTokens > 0 && state.settings.maxTokens < 2000){
+    U.toast('提示：token 上限过小（' + state.settings.maxTokens + '），可能截断重要内容');
+  } else {
+    U.toast('设置已保存');
+  }
 };
-// 查看当前上下文弹窗
+// 查看当前上下文弹窗（三档记忆分区：标签短句可看详情/改名，可移动档位/删除）
 U.openContextModal = function(){
   var c = App.storage.currentConv();
   if (!c){ U.toast('当前没有对话'); return; }
@@ -497,10 +501,31 @@ U.openContextModal = function(){
   var html = '<div class="ctx-info-line">档位：' + C.escapeHtml(levelName) + '（窗口内保留最近 ' + info.rounds + ' 轮）</div>'
     + '<div class="ctx-info-line">消息总数：' + info.totalMsgs + ' · 窗口内：' + info.inWindow + ' · 窗口外：' + info.overflow + '</div>'
     + '<div class="ctx-info-line">估算总内容：约 ' + info.estTokens + ' tokens（字符数 / 2 粗估）</div>'
-    + '<div class="ctx-info-line">自动压缩：' + (info.autoCompress ? '开启（详细度 ' + ({high:'高',mid:'中',low:'低'}[info.detail] || info.detail) + '）' : '关闭') + '</div>'
-    + '<div class="ctx-digest-title">已压缩的历史摘要</div>'
-    + '<div class="ctx-digest-body">' + (info.digest ? C.escapeHtml(info.digest) : '（暂无摘要：窗口外的历史在自动压缩关闭时不会被携带）') + '</div>'
-    + (info.digestUpdatedAt ? '<div class="ctx-info-line">摘要更新时间：' + C.escapeHtml(new Date(info.digestUpdatedAt).toLocaleString()) + '</div>' : '');
+    + '<div class="ctx-info-line">自动压缩：' + (info.autoCompress ? '开启（' + ({high:'高',mid:'中',low:'低'}[info.detail] || info.detail) + '详细度）' : '关闭') + (info.memoryUpdatedAt ? ' · 记忆更新：' + C.escapeHtml(new Date(info.memoryUpdatedAt).toLocaleString()) : '') + '</div>';
+  var groups = { high: { name:'重要', items: [] }, mid: { name:'比较重要', items: [] }, low: { name:'不太重要', items: [] } };
+  (info.items || []).forEach(function(it){ (groups[it.importance] || groups.mid).items.push(it); });
+  ['high','mid','low'].forEach(function(gk){
+    var g = groups[gk];
+    if (!g.items.length) return;
+    html += '<div class="ctx-mem-group"><div class="ctx-mem-gtitle">' + g.name + '（' + g.items.length + '）</div>';
+    g.items.forEach(function(it){
+      html += '<div class="ctx-mem-item" data-mem-id="' + it.id + '">'
+        + '<div class="ctx-mem-row">'
+        + '<span class="ctx-mem-label" title="点击展开详情，再点一次可改名">' + C.escapeHtml(it.label) + '</span>'
+        + '<span class="ctx-mem-ops">'
+        + '<select class="ctx-mem-move" title="移动到其他档位">'
+        + '<option value="high"' + (it.importance === 'high' ? ' selected' : '') + '>重要</option>'
+        + '<option value="mid"' + (it.importance === 'mid' ? ' selected' : '') + '>比较重要</option>'
+        + '<option value="low"' + (it.importance === 'low' ? ' selected' : '') + '>不太重要</option>'
+        + '</select>'
+        + '<button class="ctx-mem-del" title="删除该记忆（再次点击确认）">删</button>'
+        + '</span></div>'
+        + '<div class="ctx-mem-detail">' + C.escapeHtml(it.detail) + '</div>'
+        + '</div>';
+    });
+    html += '</div>';
+  });
+  if (!(info.items || []).length) html += '<div class="ctx-info-line">暂无记忆条目：窗口外的历史在自动压缩开启后会自动提炼为标签化记忆。</div>';
   C.$('ctx-info').innerHTML = html;
   C.$('ctx-mask').classList.add('show');
 };
@@ -694,6 +719,52 @@ U.bindEvents = function(){
   C.$('btn-ctx-view').addEventListener('click', U.openContextModal);
   C.$('btn-ctx-close').addEventListener('click', function(){ C.$('ctx-mask').classList.remove('show'); });
   C.$('ctx-mask').addEventListener('click', function(e){ if (e.target === this) this.classList.remove('show'); });
+  // 记忆条目交互：移动档位 / 双击删除 / 点击改名
+  C.$('ctx-info').addEventListener('change', function(e){
+    var sel = e.target.closest('.ctx-mem-move');
+    if (!sel) return;
+    var item = e.target.closest('.ctx-mem-item');
+    var c = App.storage.currentConv();
+    if (c && item && App.ctx.moveItem(c, item.getAttribute('data-mem-id'), sel.value)){
+      App.storage.saveConvs();
+      U.openContextModal();
+    }
+  });
+  C.$('ctx-info').addEventListener('click', function(e){
+    var del = e.target.closest('.ctx-mem-del');
+    if (del){
+      var item = e.target.closest('.ctx-mem-item');
+      var c = App.storage.currentConv();
+      var id = item.getAttribute('data-mem-id');
+      if (del.classList.contains('armed')){
+        App.ctx.removeItem(c, id);
+        App.storage.saveConvs();
+        U.openContextModal();
+      } else {
+        del.classList.add('armed');
+        del.textContent = '确认删';
+        setTimeout(function(){ del.classList.remove('armed'); del.textContent = '删'; }, 3000);
+      }
+      return;
+    }
+    var lab = e.target.closest('.ctx-mem-label');
+    if (lab){
+      var item2 = e.target.closest('.ctx-mem-item');
+      // 第一次点击：展开详情；已展开再点：改名
+      if (!item2.classList.contains('open')){
+        item2.classList.add('open');
+        return;
+      }
+      var c2 = App.storage.currentConv();
+      var id2 = item2.getAttribute('data-mem-id');
+      var nv = window.prompt('修改标签（不超过 15 字）', lab.textContent);
+      if (nv !== null && nv.trim()){
+        App.ctx.renameItem(c2, id2, nv);
+        App.storage.saveConvs();
+        U.openContextModal();
+      }
+    }
+  });
   C.$('btn-export-all').addEventListener('click', App.data.exportAll);
   C.$('btn-import').addEventListener('click', function(){ C.$('import-input').click(); });
   C.$('import-input').addEventListener('change', function(){

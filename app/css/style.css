@@ -237,6 +237,20 @@ input,select,textarea{font-family:inherit;font-size:14px;color:var(--text)}
 .ctx-digest-title{font-size:13px;font-weight:600;margin:14px 0 8px}
 .ctx-digest-body{font-size:13px;color:var(--text2);line-height:1.75;white-space:pre-wrap;word-break:break-word;border:1px solid var(--border);border-radius:8px;padding:10px 12px;max-height:280px;overflow-y:auto;background:#fafbfc}
 #ctx-actions{display:flex;justify-content:flex-end;margin-top:14px}
+.ctx-mem-group{margin-top:14px}
+.ctx-mem-gtitle{font-size:13px;font-weight:600;margin-bottom:8px}
+.ctx-mem-item{border:1px solid var(--border);border-radius:8px;padding:8px 12px;margin-bottom:8px;background:#fafbfc}
+.ctx-mem-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ctx-mem-label{font-size:13.5px;font-weight:600;cursor:pointer;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ctx-mem-label:hover{color:var(--accent)}
+.ctx-mem-ops{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.ctx-mem-move{font-size:12px;border:1px solid var(--border2);border-radius:6px;padding:3px 6px;background:#fff;outline:none}
+.ctx-mem-del{font-size:12px;color:var(--text2);border:1px solid var(--border2);border-radius:6px;padding:3px 8px;background:#fff}
+.ctx-mem-del:hover{border-color:var(--danger);color:var(--danger)}
+.ctx-mem-del.armed{background:var(--danger);color:#fff;border-color:var(--danger)}
+.ctx-mem-detail{display:none;font-size:13px;color:var(--text2);line-height:1.7;margin-top:8px;white-space:pre-wrap;word-break:break-word;border-top:1px dashed var(--border);padding-top:8px}
+.ctx-mem-item.open .ctx-mem-detail{display:block}
+.ctx-mem-item.open .ctx-mem-label{white-space:normal}
 
 /* ---------- 图片灯箱 ---------- */
 #lightbox{position:fixed;inset:0;background:rgba(10,12,16,.82);display:none;align-items:center;justify-content:center;z-index:200;cursor:zoom-out}

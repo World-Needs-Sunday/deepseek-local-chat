@@ -43,7 +43,8 @@ U.superArtifactsHTML = function(m){
   for (var mi2 = 0; mi2 < mods.length; mi2++){
     var r = mods[mi2];
     var rec = Array.isArray(r.scores) && r.scores.length ? r.scores.join('\n\n') : '';
-    defs.push(['mod_' + mi2, r.name + '（得分 ' + r.score + (r.passed ? '，通过' : '，未达标）'), (r.content || '') + (rec ? '\n\n【评审记录】\n' + rec : '')]);
+    var scoreTxt = (typeof r.baseScore === 'number') ? ('基础分 ' + r.baseScore + ' · 附加分 ' + (r.extraScore || 0) + ' · 综合 ' + r.score) : ('得分 ' + r.score);
+    defs.push(['mod_' + mi2, r.name + '（' + scoreTxt + (r.passed ? '，通过）' : '，未达标）'), (r.content || '') + (rec ? '\n\n【评审记录】\n' + rec : '')]);
   }
   defs.push(['integration', '整合成品（最佳）', a.integration]);
   defs.push(['smoke', '沙箱执行报告', a.smoke]);

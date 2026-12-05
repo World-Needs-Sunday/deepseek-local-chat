@@ -83,15 +83,16 @@ H.sendMessage = async function(){
       H.handleSendError(e, conv, asst);
     }
   } else {
-    // 上下文管理：三档窗口裁剪 + 自动摘要压缩（超出窗口的历史压缩为要点注入）
+    // 上下文管理：三档窗口裁剪 + 三档记忆（超出窗口的历史提炼为标签化记忆注入）
     var digestText = null;
     if (state.settings.ctxAutoCompress !== false){
-      digestText = await App.ctx.compress(conv, ctrl.signal);
-      if (conv.ctxDigest) App.storage.saveConvs();
+      await App.ctx.compress(conv, ctrl.signal);
+      if (conv.ctxMemory) App.storage.saveConvs();
+      digestText = App.ctx.memoryText(conv);
     }
     var winMsgs = App.ctx.splitByWindow(conv.messages, App.ctx.windowSize()).inWindow;
     var apiMessages = [{ role:'system', content: App.api.buildSystemPrompt() }];
-    if (digestText) apiMessages.push({ role:'system', content: '【对话历史摘要】（早期对话已压缩为要点，请结合使用）\n' + digestText });
+    if (digestText) apiMessages.push({ role:'system', content: digestText });
     apiMessages = apiMessages.concat(App.api.toApiMessages(winMsgs));
 
     var body = App.api.buildPayload(apiMessages, model, state.settings);

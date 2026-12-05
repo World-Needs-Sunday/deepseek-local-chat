@@ -16,6 +16,10 @@ P.buildSystemPrompt = function(){
   if (sp) parts.push('【用户对 AI 的要求（长期记忆），请在每一轮对话中都严格遵守】\n'+sp);
   parts.push('【环境信息】今天是 '+C.nowDateStr()+'。当回答涉及"今天、现在、最近"等时间相关问题时，请以该日期时间为准；联网搜索时也请使用该日期。');
   parts.push('【数学公式排版规范（输出公式时必须严格遵守，否则公式会渲染失败）】\n'+C.RENDER_RULES);
+  var maxTok = parseInt(state.settings.maxTokens, 10);
+  if (maxTok > 0){
+    parts.push('【输出长度要求】本次回答请控制在 '+maxTok+' token 以内；优先输出完整核心内容与结论，细节、示例、格式可酌情省略；宁可不完整也要保证核心结论完整。');
+  }
   return parts.join('\n\n');
 };
 P.toApiMessages = function(msgs){
@@ -144,14 +148,14 @@ P.firstJsonError = function(text){
   var t = String(text || '').replace(/^```(json)?\s*/,'').replace(/```\s*$/,'').trim();
   try { JSON.parse(t); return null; } catch(e){ return (e && e.message) || '未知解析错误'; }
 };
-/* ---------- 无意义循环检测器 ----------
- * 两层检测：尾窗周期重复（4 段相似度 >0.8）+ 5-gram 去重率过低；
- * 连续触发 2 次才判循环（防误杀合法重复，如代码枚举/列表）；
- * 检测前去除空白（换行/空格不参与匹配，保护代码块结构）。
+/* ---------- 无意义循环检测器（极端才封杀版） ----------
+ * 5 类信号全部保留，阈值推到极端：只截断"肯定明显"的无意义输出，
+ * 正常内容（代码/表格/列表/排比）不会触发；连续触发 2 次才判循环。
  */
 P.LoopGuard = function(opts){
   opts = opts || {};
-  var win = opts.window || 1200;
+  var LO = consts.LOOP;
+  var win = opts.window || 2000;
   var checkEvery = opts.checkEvery || 100;
   var hits = 0, buf = '', lastLen = 0;
   function _sim(x, y){
@@ -161,24 +165,59 @@ P.LoopGuard = function(opts){
     for (var i=0;i<n;i++) if (x[i] === y[i]) same++;
     return same / Math.max(x.length, y.length);
   }
-  function _detectLoop(w){
-    var s = w.replace(/\s+/g, '');
-    if (s.length < 120) return false;
-    for (var p = 2; p <= 40; p++){
-      var tail = s.slice(-p * 4);
-      if (tail.length < p * 4) break;
-      var a = tail.slice(0, p), b = tail.slice(p, 2*p), c = tail.slice(2*p, 3*p), d = tail.slice(3*p);
-      var sim = Math.min(_sim(a, b), _sim(b, c), _sim(c, d));
-      if (sim > 0.8) return true;
+  // 去除空白 + Markdown 表格分隔行/水平线装饰，避免正常排版被误判
+  function _clean(s){
+    return s.replace(/^[\s\-=|:]*$/gm, '').replace(/\s+/g, '');
+  }
+  // 检测"递增自然数序列"：如 123456789101112…（连续项 ≥ SEQ_COUNT_MIN）
+  function _incNumSeq(s){
+    var re = /\d{16,}/g, m;
+    while ((m = re.exec(s))){
+      var numStr = m[0];
+      for (var w0 = 1; w0 <= 4; w0++){
+        var pos = 0, prev = -1, count = 0, ok = true;
+        while (pos < numStr.length){
+          var w = (prev === -1) ? w0 : String(prev + 1).length;
+          var seg = numStr.slice(pos, pos + w);
+          if (seg.length !== w || !/^\d+$/.test(seg)){ ok = false; break; }
+          var v = parseInt(seg, 10);
+          if (prev !== -1 && v !== prev + 1){ ok = false; break; }
+          prev = v; pos += w; count++;
+        }
+        if (ok && count >= LO.SEQ_COUNT_MIN) return true;
+      }
     }
-    if (s.length >= 300){
+    return false;
+  }
+  function _detectExtreme(w){
+    var s = _clean(w);
+    // ③ 同字符连续 / ④ 递增数字序列 / ⑤ 同词连续：信号自身有长度要求，不受窗口门槛限制
+    if (new RegExp('(.)\\1{' + (LO.RUN_MIN - 1) + ',}').test(s)) return true;
+    if (_incNumSeq(s)) return true;
+    if (new RegExp('(.{1,4})\\1{' + (LO.WORD_MIN - 1) + ',}').test(s)) return true;
+    if (s.length < 200) return false;
+    // ① 周期重复：6 段几乎逐字相同
+    for (var p = 2; p <= LO.PERIOD_MAX; p++){
+      var need = p * LO.PERIOD_SEGS;
+      var tail = s.slice(-need);
+      if (tail.length < need) break;
+      var ok = true;
+      for (var k = 0; k < LO.PERIOD_SEGS - 1; k++){
+        var a = tail.slice(k*p, (k+1)*p), b = tail.slice((k+1)*p, (k+2)*p);
+        if (_sim(a, b) <= LO.PERIOD_SIM){ ok = false; break; }
+      }
+      if (ok) return true;
+    }
+    // ② n-gram 去重比极低（输出几乎全是同几个短语）
+    var win2 = s.slice(-LO.NGRAM_WIN);
+    if (win2.length >= 400){
       var seen = {}, uni = 0, tot = 0;
-      for (var i = 0; i + 5 <= s.length; i += 5){
-        var g = s.slice(i, i + 5);
+      for (var i = 0; i + 5 <= win2.length; i += 5){
+        var g = win2.slice(i, i+5);
         tot++;
         if (!seen[g]){ seen[g] = 1; uni++; }
       }
-      if (tot >= 40 && uni / tot < 0.3) return true;
+      if (tot >= 60 && uni / tot < LO.NGRAM_RATIO) return true;
     }
     return false;
   }
@@ -187,8 +226,8 @@ P.LoopGuard = function(opts){
     buf += chunk;
     if (buf.length - lastLen < checkEvery) return false;
     lastLen = buf.length;
-    if (_detectLoop(buf.slice(-win))){ hits++; } else { hits = 0; }
-    return hits >= 2;
+    if (_detectExtreme(buf.slice(-win))){ hits++; } else { hits = 0; }
+    return hits >= LO.TRIGGER_COUNT;
   };
 };
 P.stallMsFor = function(stageId){
