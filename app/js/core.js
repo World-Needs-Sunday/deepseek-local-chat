@@ -16,7 +16,11 @@ C.consts = {
     model: 'deepseek-flash',
     effort: 'high',          // off | high | max  （低/中/高）
     webSearch: false,
-    superThinking: false     // 超级思考：多智能体流水线
+    superThinking: false,    // 超级思考：多智能体流水线
+    maxTokens: 0,            // 单次思考最多消耗 token（含思考 token），0 = 不限
+    ctxLevel: 'high',        // 上下文窗口档位：low/mid/high（4/8/16 轮）
+    ctxAutoCompress: true,   // 超出窗口后是否自动摘要压缩
+    ctxCompressDetail: 'high'// 压缩详细度：high 尽量保留原意 / mid / low 省略次要细节
   },
   MODEL_LABEL: { 'deepseek-flash': 'V4.1 Flash', 'deepseek-v4-pro': 'V4 Pro' },
   EFFORT_LABEL: { off:'快速模式（关闭思考）', high:'思考模式（推荐）', max:'深度思考（更慢更深入）' },
@@ -37,7 +41,12 @@ C.consts = {
     { name:'整体验收', model:'flash', id:'finalCheck' },
     { name:'输出排版', model:'pro', id:'output' }
   ],
-  WEB_TOOL: [{ type:'deepseek_web_search' }]
+  WEB_TOOL: [{ type:'deepseek_web_search' }],
+  CTX_LEVELS: { low: 4, mid: 8, high: 16 },            // 上下文窗口档位（轮数）
+  CTX_DETAIL_LEN: { high: 800, mid: 500, low: 300 },   // 压缩摘要目标长度（字）
+  STALL_MS_SHORT: 60000,   // 轻环节（检索/评分/核验）停滞阈值
+  STALL_MS_LONG: 90000,    // 长生成环节（制作/整合/排版）停滞阈值
+  HARD_TIMEOUT_MS: 15 * 60 * 1000   // 兜底总超时（15 分钟，正常思考不受限）
 };
 
 /* ---------- 全局状态 ---------- */

@@ -29,6 +29,20 @@ S.appendCompleted = function(acc, name, content){
   }
   return next;
 };
+// 已完成模块的结构化行为契约（制作/评分环节用，替代全文传递以省 token）：
+// 结构化（目标+验收标准+产出概览）保留下游防回退所需信息，全文只在整合环节传递
+S.buildModuleHandoff = function(modResults){
+  if (!modResults || !modResults.length) return '';
+  var lines = ['【已完成模块的行为契约】（已通过验收，后续修改不得破坏；只需了解对外行为，无需全文）'];
+  for (var i=0;i<modResults.length;i++){
+    var r = modResults[i];
+    lines.push((i+1) + '. 模块「' + (r.name || '') + '」（得分 ' + r.score + '，验收通过）'
+      + '\n   - 作用：' + (r.goal || '')
+      + '\n   - 验收标准：' + (r.accept || '')
+      + '\n   - 产出概览：' + C.truncText(String(r.content || '').replace(/\n+/g, ' '), 300));
+  }
+  return lines.join('\n');
+};
 // 解析方案智能体输出的 JSON 方案；失败返回 null
 S.parsePlanJson = function(text){
   var t = String(text || '').replace(/^```(json)?\s*/,'').replace(/```\s*$/,'').trim();
@@ -235,6 +249,10 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
   }
   var sts = asst.super.stages;
   function phaseDone(i){ return !!(sts[i] && sts[i].status === 'done'); }
+  // 流水线中间环节调用的公共配置：不应用用户设置的 max_tokens（中间产物截断会破坏流水线）
+  function midCfg(stageId, extra){
+    return Object.assign({ stageId: stageId, signal: ctrl.signal, applyMaxTokens: false }, extra || {});
+  }
 
   try {
     // ① 需求猜测
@@ -245,7 +263,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
       setStage(0, 'running', 1);
       var reqSys = env + '\n\n你是需求分析专家。请根据用户的问题' + (hasImages ? '（可能包含图片，请结合图片内容）' : '') + '推测用户的真实需求与深层意图，输出《需求评价报告》，包含：\n1. 核心需求\n2. 隐含需求\n3. 成功标准（尽量具体、可验证；优先给出可在代码层面自检或逻辑推理验证的标准，例如无报错、逻辑正确、含自测用例、静态检查通过，不要依赖真实设备实测、性能录制、截图等无法自动执行的验证）\n4. 约束与边界\n5. 期望输出形式。\n若问题中包含【用户调研问答】段落，请把其中的关键信息整合进《需求评价报告》各节，确保报告贴合用户真实意图。\n只输出报告本身，不要执行任务。';
       var reqBlocks = App.research.injectIntoReqBlocks(S.userContentBlocks(userMsg, true), App.research.researchUserText(asst));
-      reqRes = await App.api.superStageCall([{ role:'system', content: reqSys }, { role:'user', content: reqBlocks }], { model: S.superStageModel('req', hasImages), stageId: 'req', signal: ctrl.signal });
+      reqRes = await App.api.superStageCall([{ role:'system', content: reqSys }, { role:'user', content: reqBlocks }], { model: S.superStageModel('req', hasImages), effort: effort, stageId: 'req', signal: ctrl.signal, applyMaxTokens: false });
       setArtifact('req', reqRes.content); addUsage(reqRes.usage); setStage(0, 'done');
     }
 
@@ -255,7 +273,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
       setStage(1, 'running', 1);
       try {
         var s1Sys = env + '\n\n你是信息检索助手。请联网搜索与《需求评价报告》相关的资料，**优先查找网上相似的案例、范例、教程、参考实现**，并对检索结果做摘要整理：分条列出找到的相似案例与关键信息，注明来源标题。';
-        search1Res = await App.api.superStageCall([{ role:'system', content: s1Sys }, { role:'user', content: '原始问题：\n' + S.userTextOf(userMsg) + '\n\n《需求评价报告》：\n' + reqRes.content }], { model: 'deepseek-flash', tools: consts.WEB_TOOL, stageId: 'search1', signal: ctrl.signal });
+        search1Res = await App.api.superStageCall([{ role:'system', content: s1Sys }, { role:'user', content: '原始问题：\n' + S.userTextOf(userMsg) + '\n\n《需求评价报告》：\n' + reqRes.content }], { model: 'deepseek-flash', tools: consts.WEB_TOOL, effort: 'low', stageId: 'search1', signal: ctrl.signal, applyMaxTokens: false });
         setArtifact('search1', search1Res.content);
         ctx.allSources = S.mergeSources(ctx.allSources, S.extractSources(search1Res));
       } catch(e){ if (App.api.isUserAbort(e)) throw e; setArtifact('search1', '（检索失败：' + e.message + '）'); }
@@ -279,7 +297,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
         var pSys = env + '\n\n你是方案架构师。基于《需求评价报告》与检索摘要，制定一份执行方案，输出 JSON 对象（不要输出其他内容）：\n{"title":"方案标题","overview":"一句话概述","flowchart":"文字流程：模块一 → 模块二 → … → 内容整合 → 整体验收 → 输出","modules":[{"name":"模块名称","goal":"模块目标","accept":"模块验收标准","points":"内容要点"}],"integration":{"goal":"整合目标","accept":"整合验收标准"},"final_check":{"accept":"整体验收标准"}}\n要求：把任务拆分为 2~6 个可独立验收的模块，按执行顺序排列；长任务必须拆分，简单任务可只分 1 个模块；每个模块的验收标准必须具体且可在纯代码层面自检或逻辑推理验证（如无 console 报错、逻辑正确、含自测用例、静态检查通过、参数一致性），不得把真实设备实测、性能录制、截图、长时间运行观察等无法自动执行的验证作为硬性验收项（可作为可选建议）。';
         var pUser = '《需求评价报告》：\n' + reqRes.content + '\n\n检索摘要：\n' + (asst.super.artifacts.search1 || '（无）')
           + (planPrevText ? '\n\n' + S.revisionPack(planPrevText, planIssues, null) : '');
-        var planRes = await App.api.superStageCall([{ role:'system', content: pSys }, { role:'user', content: pUser }], { model: S.superStageModel('plan', hasImages), json: true, stageId: 'plan', signal: ctrl.signal });
+        var planRes = await App.api.superStageCall([{ role:'system', content: pSys }, { role:'user', content: pUser }], { model: S.superStageModel('plan', hasImages), json: true, effort: effort, stageId: 'plan', signal: ctrl.signal, applyMaxTokens: false });
         planPrevText = planRes.content;
         var pj = S.parsePlanJson(planRes.content) || S.fallbackPlan();
         setArtifact('plan', S.planSummaryText(pj)); addUsage(planRes.usage);
@@ -288,7 +306,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
         var scSys = env + '\n\n你是方案评审员。对照《需求评价报告》评审执行方案，输出 JSON 对象：{"score": 0到100的整数,"pass": true或false,"issues": [{"point": "问题点","suggestion": "修改建议"}],"summary": "总体简评"}。评审维度：模块拆分是否合理、验收标准是否可验证、流程是否完整、是否满足需求报告。';
         var scRes = null, scoreCallErr = '';
         try {
-          scRes = await App.api.superStageCall([{ role:'system', content: scSys }, { role:'user', content: '《需求评价报告》：\n' + reqRes.content + '\n\n执行方案：\n' + planRes.content }], { model: 'deepseek-flash', json: true, stageId: 'planScore', signal: ctrl.signal });
+          scRes = await App.api.superStageCall([{ role:'system', content: scSys }, { role:'user', content: '《需求评价报告》：\n' + reqRes.content + '\n\n执行方案：\n' + planRes.content }], { model: 'deepseek-flash', json: true, effort: 'low', stageId: 'planScore', signal: ctrl.signal, applyMaxTokens: false });
         } catch(e){ if (App.api.isUserAbort(e)) throw e; scoreCallErr = (e && e.message) || '评分调用失败'; }
         addUsage(scRes && scRes.usage);
         var p = S.parseScoreJson(scRes ? scRes.content : '', threshold);
@@ -329,7 +347,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
         }
         var s2Res = null;
         try {
-          s2Res = await App.api.superStageCall([{ role:'system', content: s2Sys }, { role:'user', content: s2User }], { model: 'deepseek-flash', tools: consts.WEB_TOOL, stageId: 'search2', signal: ctrl.signal });
+          s2Res = await App.api.superStageCall([{ role:'system', content: s2Sys }, { role:'user', content: s2User }], { model: 'deepseek-flash', tools: consts.WEB_TOOL, effort: 'low', stageId: 'search2', signal: ctrl.signal, applyMaxTokens: false });
           search2Text += (r > 1 ? '\n\n【第' + r + '轮 · 交叉验证】\n' : '') + s2Res.content;
           setArtifact('search2', search2Text);
           ctx.allSources = S.mergeSources(ctx.allSources, S.extractSources(s2Res));
@@ -350,7 +368,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
     } else {
       setStage(5, 'running', 1);
       var vSys = env + '\n\n你是事实核查员。请基于《资料汇编》与来源列表核对关键事实的可靠性，剔除存疑或矛盾内容，输出《核验报告》：\n1. 可信要点\n2. 存疑项及处理建议\n3. 修正后的关键信息。';
-      vRes = await App.api.superStageCall([{ role:'system', content: vSys }, { role:'user', content: '执行方案：\n' + planSummary + '\n\n《资料汇编》：\n' + search2Text + '\n\n来源列表：\n' + S.sourcesText(ctx.allSources.slice(0, 12)) }], { model: S.superStageModel('verify', hasImages), stageId: 'verify', signal: ctrl.signal });
+      vRes = await App.api.superStageCall([{ role:'system', content: vSys }, { role:'user', content: '执行方案：\n' + planSummary + '\n\n《资料汇编》：\n' + search2Text + '\n\n来源列表：\n' + S.sourcesText(ctx.allSources.slice(0, 12)) }], { model: S.superStageModel('verify', hasImages), effort: 'low', stageId: 'verify', signal: ctrl.signal, applyMaxTokens: false });
       setArtifact('verify', vRes.content); addUsage(vRes.usage); setStage(5, 'done');
     }
 
@@ -359,10 +377,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
     var relatedMat = C.truncText(search2Text + '\n\n来源列表：\n' + S.sourcesText(ctx.allSources.slice(0, 12)), 4000);
     // 恢复：已验收模块直接复用产物，从下一个未完成模块继续
     var modResults = Array.isArray(asst.super.artifacts.modules) ? asst.super.artifacts.modules : [];
-    var completedText = '';
-    for (var rc = 0; rc < modResults.length; rc++){
-      completedText = S.appendCompleted(completedText, modResults[rc].name, modResults[rc].content);
-    }
+    var handoffText = S.buildModuleHandoff(modResults);   // 结构化行为契约（省 token，防回退仍有效）
     for (var mi = modResults.length; mi < planJson.modules.length; mi++){
       var md = planJson.modules[mi];
       asst.super.flow.nodes[mi].status = 'running'; asst.super.flow.nodes[mi].tries = 1;
@@ -381,7 +396,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
           + '\n\n《需求评价报告》：\n' + reqRes.content
           + '\n\n执行方案：\n' + planSummary
           + '\n\n《核验报告》：\n' + vRes.content
-          + (completedText ? '\n\n【已完成模块的产出】（已通过验收，修改时不得破坏其行为）\n' + completedText : '')
+          + (handoffText ? '\n\n' + handoffText : '')
           + '\n\n【当前模块】\n名称：' + (md.name || '')
           + '\n目标：' + (md.goal || '')
           + '\n内容要点：' + (md.points || '')
@@ -389,7 +404,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
           + (modPrev ? '\n\n' + S.revisionPack(modPrev, modIssues, relatedMat) : '');
         var dMsgs = [{ role:'system', content: dSys }, { role:'user', content: dUser }];
         if (hasImages && mi === 0) dMsgs.push({ role:'user', content: S.userContentBlocks(userMsg, true) });
-        var dRes = await App.api.superStageCall(dMsgs, { model: S.superStageModel('draft', hasImages), stageId: 'draft', signal: ctrl.signal });
+        var dRes = await App.api.superStageCall(dMsgs, { model: S.superStageModel('draft', hasImages), effort: effort, stageId: 'draft', signal: ctrl.signal, applyMaxTokens: false });
         modPrev = dRes.content; addUsage(dRes.usage);
         setStage(6, 'done');
         setStage(7, 'running', mt);
@@ -397,7 +412,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
         var modSmoke = App.smoke.isFullHtml(dRes.content) ? await App.smoke.runHtmlSmoke(dRes.content) : null;
         var cRes = null, cScoreErr = '';
         try {
-          cRes = await App.api.superStageCall([{ role:'system', content: cSys }, { role:'user', content: '【模块】\n' + (md.name || '') + '\n目标：' + (md.goal || '') + '\n验收标准：' + (md.accept || '') + '\n\n【前序模块行为摘要】（用于检查是否回退）\n' + C.truncText(completedText, 6000) + '\n\n【模块产出】\n' + dRes.content + '\n\n' + App.smoke.smokeReportText(modSmoke) }], { model: 'deepseek-flash', json: true, stageId: 'score', signal: ctrl.signal });
+          cRes = await App.api.superStageCall([{ role:'system', content: cSys }, { role:'user', content: '【模块】\n' + (md.name || '') + '\n目标：' + (md.goal || '') + '\n验收标准：' + (md.accept || '') + '\n\n' + (handoffText ? handoffText + '\n\n' : '') + '【模块产出】\n' + dRes.content + '\n\n' + App.smoke.smokeReportText(modSmoke) }], { model: 'deepseek-flash', json: true, effort: 'low', stageId: 'score', signal: ctrl.signal, applyMaxTokens: false });
         } catch(e){ if (App.api.isUserAbort(e)) throw e; cScoreErr = (e && e.message) || '评分调用失败'; }
         addUsage(cRes && cRes.usage);
         var cp = S.parseScoreJson(cRes ? cRes.content : '', threshold);
@@ -412,7 +427,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
       asst.super.flow.nodes[mi].status = modPassed ? 'done' : 'warn';
       modResults.push({ name: md.name || ('模块' + (mi+1)), goal: md.goal || '', accept: md.accept || '', content: bestMod.content, score: bestMod.score, scores: modScores, passed: modPassed });
       setArtifact('modules', modResults);
-      completedText = S.appendCompleted(completedText, md.name || '', bestMod.content);
+      handoffText = S.buildModuleHandoff(modResults);
       App.superUi.updateSuperUI(asst);
     }
 
@@ -437,7 +452,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
           + '\n\n整合验收标准：\n' + ((planJson.integration && planJson.integration.accept) || '内容完整、格式统一')
           + '\n\n各模块产出：\n' + modsText
           + (integPrev ? '\n\n' + S.revisionPack(integPrev, integIssues, null) : '');
-        var integRes = await App.api.superStageCall([{ role:'system', content: itSys }, { role:'user', content: itUser }], { model: S.superStageModel('integrate', hasImages), stageId: 'integrate', signal: ctrl.signal });
+        var integRes = await App.api.superStageCall([{ role:'system', content: itSys }, { role:'user', content: itUser }], { model: S.superStageModel('integrate', hasImages), effort: effort, stageId: 'integrate', signal: ctrl.signal, applyMaxTokens: false });
         integPrev = integRes.content; addUsage(integRes.usage);
         setStage(8, 'done');
         setStage(9, 'running', it);
@@ -447,7 +462,7 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
         setArtifact('smoke', App.smoke.smokeReportText(integSmoke));
         var fcRes = null, fcErr = '';
         try {
-          fcRes = await App.api.superStageCall([{ role:'system', content: fcSys }, { role:'user', content: '《需求评价报告》：\n' + reqRes.content + '\n\n整体验收标准：\n' + ((planJson.final_check && planJson.final_check.accept) || '') + '\n\n【用户原始材料前 20000 字符】（用于检查回退）\n' + C.truncText(userMat, 20000) + '\n\n整合成品：\n' + integRes.content + '\n\n' + App.smoke.smokeReportText(integSmoke) }], { model: 'deepseek-flash', json: true, stageId: 'finalCheck', signal: ctrl.signal });
+          fcRes = await App.api.superStageCall([{ role:'system', content: fcSys }, { role:'user', content: '《需求评价报告》：\n' + reqRes.content + '\n\n整体验收标准：\n' + ((planJson.final_check && planJson.final_check.accept) || '') + '\n\n【用户原始材料前 20000 字符】（用于检查回退）\n' + C.truncText(userMat, 20000) + '\n\n整合成品：\n' + integRes.content + '\n\n' + App.smoke.smokeReportText(integSmoke) }], { model: 'deepseek-flash', json: true, effort: 'low', stageId: 'finalCheck', signal: ctrl.signal, applyMaxTokens: false });
         } catch(e){ if (App.api.isUserAbort(e)) throw e; fcErr = (e && e.message) || '评分调用失败'; }
         addUsage(fcRes && fcRes.usage);
         var fp = S.parseScoreJson(fcRes ? fcRes.content : '', threshold);
@@ -484,6 +499,8 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
       thinking: { type: 'enabled' },
       reasoning_effort: effort
     };
+    var maxTok = parseInt(state.settings.maxTokens, 10);
+    if (maxTok > 0) iBody.max_tokens = maxTok;   // 最终回答：应用用户设置的单次思考上限
     var resp9 = await fetch(consts.API_BASE + '/chat/completions', {
       method:'POST',
       headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer ' + state.settings.apiKey },
@@ -495,7 +512,10 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
       try { errJson9 = await resp9.json(); } catch(e){}
       throw new Error(App.api.apiErrorMessage(resp9.status, errJson9));
     }
-    await App.api.consumeStream(resp9, asst);
+    var outReason = await App.api.consumeStream(resp9, asst);
+    if (outReason === 'loop' || outReason === 'stall'){
+      asst.content += '\n\n> （检测到' + (outReason === 'loop' ? '无意义重复输出' : '响应停滞') + '，已保留已生成内容并提前停止）';
+    }
     setStage(10, 'done');
     asst.super.flow.nodes[integIdx + 2].status = 'done';
 

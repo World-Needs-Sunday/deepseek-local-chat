@@ -58,6 +58,10 @@ U.syncControls = function(){
   C.$('super-toggle').classList.toggle('on', superOn);
   C.$('api-key-input').value = s.apiKey;
   C.$('sys-prompt-input').value = s.systemPrompt || '';
+  C.$('max-tokens-input').value = s.maxTokens || 0;
+  C.$('ctx-level-input').value = s.ctxLevel || 'high';
+  C.$('ctx-auto-input').checked = s.ctxAutoCompress !== false;
+  C.$('ctx-detail-input').value = s.ctxCompressDetail || 'high';
 };
 U.renderMessages = function(){
   state.liveEls = {};
@@ -178,6 +182,9 @@ U.messageHTML = function(m){
         parts.push('思考 '+u.completion_tokens_details.reasoning_tokens);
       }
       parts.push('输出 '+u.completion_tokens);
+      if (typeof u.prompt_cache_hit_tokens === 'number' && u.prompt_cache_hit_tokens > 0){
+        parts.push('缓存命中 '+u.prompt_cache_hit_tokens);
+      }
       usageHTML = '<div class="usage-line">'+parts.join(' · ')+' tokens</div>';
     }
     h += '<div class="msg assistant" data-id="'+m.id+'">'
@@ -472,9 +479,30 @@ U.closeSettings = function(){
 U.saveSettingsFromModal = function(){
   state.settings.apiKey = C.$('api-key-input').value.trim() || state.settings.apiKey;
   state.settings.systemPrompt = C.$('sys-prompt-input').value;
+  var mt = parseInt(C.$('max-tokens-input').value, 10);
+  state.settings.maxTokens = (mt > 0) ? mt : 0;
+  state.settings.ctxLevel = C.$('ctx-level-input').value;
+  state.settings.ctxAutoCompress = !!C.$('ctx-auto-input').checked;
+  state.settings.ctxCompressDetail = C.$('ctx-detail-input').value;
   App.storage.saveSettings();
   U.closeSettings();
   U.toast('设置已保存');
+};
+// 查看当前上下文弹窗
+U.openContextModal = function(){
+  var c = App.storage.currentConv();
+  if (!c){ U.toast('当前没有对话'); return; }
+  var info = App.ctx.inspect(c);
+  var levelName = { low:'低（4 轮）', mid:'中（8 轮）', high:'高（16 轮）' }[info.level] || info.level;
+  var html = '<div class="ctx-info-line">档位：' + C.escapeHtml(levelName) + '（窗口内保留最近 ' + info.rounds + ' 轮）</div>'
+    + '<div class="ctx-info-line">消息总数：' + info.totalMsgs + ' · 窗口内：' + info.inWindow + ' · 窗口外：' + info.overflow + '</div>'
+    + '<div class="ctx-info-line">估算总内容：约 ' + info.estTokens + ' tokens（字符数 / 2 粗估）</div>'
+    + '<div class="ctx-info-line">自动压缩：' + (info.autoCompress ? '开启（详细度 ' + ({high:'高',mid:'中',low:'低'}[info.detail] || info.detail) + '）' : '关闭') + '</div>'
+    + '<div class="ctx-digest-title">已压缩的历史摘要</div>'
+    + '<div class="ctx-digest-body">' + (info.digest ? C.escapeHtml(info.digest) : '（暂无摘要：窗口外的历史在自动压缩关闭时不会被携带）') + '</div>'
+    + (info.digestUpdatedAt ? '<div class="ctx-info-line">摘要更新时间：' + C.escapeHtml(new Date(info.digestUpdatedAt).toLocaleString()) + '</div>' : '');
+  C.$('ctx-info').innerHTML = html;
+  C.$('ctx-mask').classList.add('show');
 };
 
 /* ---------- 事件绑定 ---------- */
@@ -663,6 +691,9 @@ U.bindEvents = function(){
   C.$('btn-modal-save').addEventListener('click', U.saveSettingsFromModal);
   C.$('btn-modal-cancel').addEventListener('click', U.closeSettings);
   C.$('modal-mask').addEventListener('click', function(e){ if (e.target === this) U.closeSettings(); });
+  C.$('btn-ctx-view').addEventListener('click', U.openContextModal);
+  C.$('btn-ctx-close').addEventListener('click', function(){ C.$('ctx-mask').classList.remove('show'); });
+  C.$('ctx-mask').addEventListener('click', function(e){ if (e.target === this) this.classList.remove('show'); });
   C.$('btn-export-all').addEventListener('click', App.data.exportAll);
   C.$('btn-import').addEventListener('click', function(){ C.$('import-input').click(); });
   C.$('import-input').addEventListener('change', function(){

@@ -142,6 +142,7 @@ U.superMessageHTML = function(m, name){
     var parts = ['输入 ' + u.prompt_tokens];
     if (u.completion_tokens_details && u.completion_tokens_details.reasoning_tokens) parts.push('思考 ' + u.completion_tokens_details.reasoning_tokens);
     parts.push('输出 ' + u.completion_tokens);
+    if (typeof u.prompt_cache_hit_tokens === 'number' && u.prompt_cache_hit_tokens > 0) parts.push('缓存命中 ' + u.prompt_cache_hit_tokens);
     h += '<div class="usage-line">' + parts.join(' · ') + ' tokens（全程合计）</div>';
   }
   h += '</div>';

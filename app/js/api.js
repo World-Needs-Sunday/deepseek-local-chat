@@ -41,6 +41,8 @@ P.buildPayload = function(msgs, model, cfg){
     messages: msgs,
     stream: true
   };
+  var maxTok = parseInt(state.settings.maxTokens, 10);
+  if (maxTok > 0) body.max_tokens = maxTok;   // 用户设置的单次思考 token 上限（含思考 token）
   if (cfg.effort === 'off'){
     body.thinking = { type:'disabled' };
   } else {
@@ -142,6 +144,131 @@ P.firstJsonError = function(text){
   var t = String(text || '').replace(/^```(json)?\s*/,'').replace(/```\s*$/,'').trim();
   try { JSON.parse(t); return null; } catch(e){ return (e && e.message) || '未知解析错误'; }
 };
+/* ---------- 无意义循环检测器 ----------
+ * 两层检测：尾窗周期重复（4 段相似度 >0.8）+ 5-gram 去重率过低；
+ * 连续触发 2 次才判循环（防误杀合法重复，如代码枚举/列表）；
+ * 检测前去除空白（换行/空格不参与匹配，保护代码块结构）。
+ */
+P.LoopGuard = function(opts){
+  opts = opts || {};
+  var win = opts.window || 1200;
+  var checkEvery = opts.checkEvery || 100;
+  var hits = 0, buf = '', lastLen = 0;
+  function _sim(x, y){
+    var n = Math.min(x.length, y.length);
+    if (!n) return 0;
+    var same = 0;
+    for (var i=0;i<n;i++) if (x[i] === y[i]) same++;
+    return same / Math.max(x.length, y.length);
+  }
+  function _detectLoop(w){
+    var s = w.replace(/\s+/g, '');
+    if (s.length < 120) return false;
+    for (var p = 2; p <= 40; p++){
+      var tail = s.slice(-p * 4);
+      if (tail.length < p * 4) break;
+      var a = tail.slice(0, p), b = tail.slice(p, 2*p), c = tail.slice(2*p, 3*p), d = tail.slice(3*p);
+      var sim = Math.min(_sim(a, b), _sim(b, c), _sim(c, d));
+      if (sim > 0.8) return true;
+    }
+    if (s.length >= 300){
+      var seen = {}, uni = 0, tot = 0;
+      for (var i = 0; i + 5 <= s.length; i += 5){
+        var g = s.slice(i, i + 5);
+        tot++;
+        if (!seen[g]){ seen[g] = 1; uni++; }
+      }
+      if (tot >= 40 && uni / tot < 0.3) return true;
+    }
+    return false;
+  }
+  this.reset = function(){ hits = 0; buf = ''; lastLen = 0; };
+  this.feed = function(chunk){
+    buf += chunk;
+    if (buf.length - lastLen < checkEvery) return false;
+    lastLen = buf.length;
+    if (_detectLoop(buf.slice(-win))){ hits++; } else { hits = 0; }
+    return hits >= 2;
+  };
+};
+P.stallMsFor = function(stageId){
+  return (stageId === 'draft' || stageId === 'integrate' || stageId === 'output') ? consts.STALL_MS_LONG : consts.STALL_MS_SHORT;
+};
+/* ---------- 流式响应读取（循环检测 + 停滞检测 + 兜底超时在 fetch 层） ----------
+ * 返回 { content, reasoning, annotations, server_tool_calls, usage, reason }
+ * reason：'ok'（正常读完）| 'loop'（无意义循环，已保留已生成内容）| 'stall'（停滞）
+ * 用户停止（cfg.signal abort）或真实网络错误：直接抛出
+ */
+P.readStream = async function(resp, cfg, onDelta){
+  cfg = cfg || {};
+  var out = { content:'', reasoning:'', annotations:null, server_tool_calls:null, usage:null, reason:'ok' };
+  var guard = new P.LoopGuard();
+  var stallMs = cfg.stallMs || consts.STALL_MS_SHORT;
+  var lastDataTs = Date.now();
+  var stallCtrl = new AbortController();
+  var stallReason = null;
+  function halt(reason){
+    if (!stallReason){
+      stallReason = reason;
+      try { stallCtrl.abort(); } catch(e){}
+    }
+  }
+  var timer = setInterval(function(){
+    if (Date.now() - lastDataTs > stallMs) halt('stall');
+  }, 5000);
+  var reader;
+  try { reader = resp.body.getReader(); } catch(e){ clearInterval(timer); return out; }
+  var decoder = new TextDecoder();
+  var buf = '';
+  function onLine(line){
+    line = line.replace(/\r$/,'');
+    if (!line.startsWith('data:')) return;
+    var data = line.slice(5).trim();
+    if (data === '[DONE]') return;
+    var json;
+    try { json = JSON.parse(data); } catch(e){ return; }
+    var delta = json.choices && json.choices[0] && json.choices[0].delta;
+    if (delta){
+      if (typeof delta.content === 'string') out.content += delta.content;
+      if (typeof delta.reasoning_content === 'string') out.reasoning += delta.reasoning_content;
+      if (delta.annotations) out.annotations = delta.annotations;
+      if (delta.server_tool_calls) out.server_tool_calls = delta.server_tool_calls;
+    }
+    if (json.usage) out.usage = json.usage;
+    lastDataTs = Date.now();
+  }
+  try {
+    while (true){
+      var r = await reader.read();
+      if (r.done) break;
+      buf += decoder.decode(r.value, { stream:true });
+      var idx;
+      while ((idx = buf.indexOf('\n')) >= 0){
+        onLine(buf.slice(0, idx));
+        buf = buf.slice(idx + 1);
+      }
+      if (guard.feed(out.content + out.reasoning)){
+        halt('loop');
+        try { reader.cancel(); } catch(e){}
+        break;
+      }
+      if (onDelta) onDelta(out);
+    }
+  } catch(e){
+    if (e && e.name === 'AbortError'){
+      if (cfg.signal && cfg.signal.aborted) throw e;   // 用户主动停止
+      out.reason = stallReason || 'stall';
+    } else if (e && e.message && /timeout|timed out/i.test(e.message)){
+      out.reason = 'stall';
+    } else {
+      clearInterval(timer);
+      throw e;   // 真实网络中断
+    }
+  }
+  clearInterval(timer);
+  if (stallReason && out.reason === 'ok') out.reason = stallReason;
+  return out;
+};
 P.superStageCall = async function(messages, cfg){
   var stageId = cfg.stageId || 'generic';
   if (P.circuitOpen(stageId)){
@@ -152,14 +279,17 @@ P.superStageCall = async function(messages, cfg){
   var body = {
     model: cfg.model,
     messages: messages,
-    stream: false,
-    thinking: { type: 'enabled' },
-    reasoning_effort: state.settings.effort
+    stream: true,
+    thinking: cfg.noThinking ? { type: 'disabled' } : { type: 'enabled' },
+    reasoning_effort: cfg.effort || state.settings.effort   // 环节级思考强度（评分/检索等轻环节降为 low）
   };
+  var maxTok = parseInt(state.settings.maxTokens, 10);
+  // 上限只约束用户可见的单次回答（普通聊天/输出排版）；流水线中间环节不应用（截断会破坏中间产物）
+  if (maxTok > 0 && cfg.applyMaxTokens !== false) body.max_tokens = maxTok;
   if (cfg.json) body.response_format = { type: 'json_object' };
   if (cfg.tools) body.tools = cfg.tools;
   var headers = { 'Content-Type':'application/json', 'Authorization':'Bearer ' + state.settings.apiKey };
-  var timeoutMs = cfg.timeoutMs || 180000;
+  var hardMs = consts.HARD_TIMEOUT_MS;   // 兜底 15 分钟：正常思考不受固定超时限制
   var data = null, resp = null, lastErr = null;
 
   // HTTP 层：最多 2 次尝试（首次 + 1 次重试），仅对可重试错误重试
@@ -171,7 +301,7 @@ P.superStageCall = async function(messages, cfg){
     }
     try {
       resp = await fetch(consts.API_BASE + '/chat/completions', {
-        method:'POST', headers: headers, body: JSON.stringify(body), signal: P.combineSignal(cfg.signal, timeoutMs)
+        method:'POST', headers: headers, body: JSON.stringify(body), signal: P.combineSignal(cfg.signal, hardMs)
       });
     } catch(e){
       if (P.isUserAbort(cfg.signal)) throw e;   // 用户主动停止：不重试、不计入熔断
@@ -179,13 +309,22 @@ P.superStageCall = async function(messages, cfg){
       continue;
     }
     if (resp.ok){
-      try { data = await resp.json(); }
-      catch(e){
-        if (P.isUserAbort(cfg.signal)) throw e;   // 用户主动停止发生在读取响应体时
-        lastErr = new Error('响应解析失败：' + (e && e.message ? e.message : e));
+      // 流式读取 + 循环/停滞检测（正常思考持续输出不中断）
+      var st = null;
+      try {
+        st = await P.readStream(resp, { signal: cfg.signal, stallMs: P.stallMsFor(stageId) });
+      } catch(e){
+        if (P.isUserAbort(cfg.signal)) throw e;
+        lastErr = new Error('流式读取中断：' + (e && e.message ? e.message : e));
         continue;
       }
-      break;
+      if (st.reason === 'ok' || st.reason === 'loop'){
+        data = { content: st.content, annotations: st.annotations, server_tool_calls: st.server_tool_calls, usage: st.usage, loopCut: st.reason === 'loop' };
+        break;
+      }
+      // 停滞：重试一次（服务端可能瞬时卡住）
+      lastErr = new Error('响应停滞：超过 ' + Math.round(P.stallMsFor(stageId) / 1000) + ' 秒无新内容');
+      continue;
     }
     var status = resp.status;
     var errJson = null;
@@ -217,8 +356,8 @@ P.superStageCall = async function(messages, cfg){
     P.circuitFail(stageId);
     throw lastErr || new Error('请求失败');
   }
-  var msg = data.choices && data.choices[0] && data.choices[0].message;
-  var content = (msg && msg.content) || '';
+  var content = (data && data.content) || '';
+  var annotations = data.annotations, serverCalls = data.server_tool_calls, usage = data.usage;
 
   // JSON 层：内容不是合法 JSON 时，带具体校验错误重问一次（自纠正）
   if (cfg.json){
@@ -228,13 +367,13 @@ P.superStageCall = async function(messages, cfg){
         { role:'assistant', content: C.truncText(content, 4000) },
         { role:'user', content: '你上面的输出不是合法的 JSON（解析错误：' + errInfo + '）。请重新输出，只输出一个合法的 JSON 对象，不要任何解释或代码围栏。' }
       ]);
-      var fixBody = { model: body.model, messages: fixMsgs, stream: false, thinking: body.thinking, reasoning_effort: body.reasoning_effort };
+      var fixBody = { model: body.model, messages: fixMsgs, stream: true, thinking: body.thinking, reasoning_effort: body.reasoning_effort };
       if (body.response_format) fixBody.response_format = body.response_format;
       if (body.tools) fixBody.tools = body.tools;
       var fixResp = null;
       try {
         fixResp = await fetch(consts.API_BASE + '/chat/completions', {
-          method:'POST', headers: headers, body: JSON.stringify(fixBody), signal: P.combineSignal(cfg.signal, timeoutMs)
+          method:'POST', headers: headers, body: JSON.stringify(fixBody), signal: P.combineSignal(cfg.signal, hardMs)
         });
       } catch(e){
         if (P.isUserAbort(e)) throw e;
@@ -242,27 +381,50 @@ P.superStageCall = async function(messages, cfg){
       }
       if (fixResp && fixResp.ok){
         try {
-          var fd = await fixResp.json();
-          var fm = fd.choices && fd.choices[0] && fd.choices[0].message;
-          var fc = (fm && fm.content) || '';
-          if (!P.firstJsonError(fc)){
+          var fst = await P.readStream(fixResp, { signal: cfg.signal, stallMs: consts.STALL_MS_SHORT });
+          var fc = fst.content || '';
+          if (fst.reason === 'ok' && !P.firstJsonError(fc)){
             P.circuitOk(stageId);
-            return { content: fc, annotations: fm.annotations, server_tool_calls: fm.server_tool_calls, usage: fd.usage, repaired: true };
+            return { content: fc, annotations: fst.annotations, server_tool_calls: fst.server_tool_calls, usage: fst.usage, repaired: true };
           }
-        } catch(e){}
+        } catch(e){ if (P.isUserAbort(e)) throw e; }
       }
       // 自纠正失败：返回原内容，由调用方 parseScoreJson/parsePlanJson 走降级
     }
   }
   P.circuitOk(stageId);
-  return { content: content, annotations: msg && msg.annotations, server_tool_calls: msg && msg.server_tool_calls, usage: data.usage, repaired: false };
+  return { content: content, annotations: annotations, server_tool_calls: serverCalls, usage: usage, repaired: false, loopCut: !!data.loopCut };
 };
-/* ---------- 流式接收 ---------- */
-P.consumeStream = function(resp, asst){
+/* ---------- 流式接收（聊天输出，含循环/停滞检测） ----------
+ * 返回 reason：'ok' | 'loop' | 'stall'；用户停止（AbortError）直接 reject
+ */
+P.consumeStream = function(resp, asst, opts){
+  opts = opts || {};
   return new Promise(function(resolve, reject){
     var reader = resp.body.getReader();
     var decoder = new TextDecoder();
     var buf = '';
+    var guard = opts.guard === false ? null : new P.LoopGuard();
+    var stallMs = opts.stallMs || consts.STALL_MS_LONG;
+    var lastDataTs = Date.now();
+    var stallReason = null, finished = false;
+    var timer = setInterval(function(){
+      if (!finished && Date.now() - lastDataTs > stallMs){
+        stallReason = 'stall';
+        try { reader.cancel(); } catch(e){}
+      }
+    }, 5000);
+    function haltLoop(){
+      if (!stallReason){
+        stallReason = 'loop';
+        try { reader.cancel(); } catch(e){}
+      }
+    }
+    function settle(){
+      if (finished) return;
+      finished = true;
+      clearInterval(timer);
+    }
     var rafPending = false;
     function scheduleRender(){
       if (rafPending) return;
@@ -277,7 +439,7 @@ P.consumeStream = function(resp, asst){
       line = line.replace(/\r$/,'');
       if (!line.startsWith('data:')) return;
       var data = line.slice(5).trim();
-      if (data === '[DONE]'){ resolve(); return; }
+      if (data === '[DONE]'){ settle(); resolve('ok'); return; }
       var json;
       try { json = JSON.parse(data); } catch(e){ return; }
       var delta = json.choices && json.choices[0] && json.choices[0].delta;
@@ -289,19 +451,33 @@ P.consumeStream = function(resp, asst){
         if (delta.server_tool_calls) asst.serverCalls = delta.server_tool_calls;
       }
       if (json.usage) asst.usage = json.usage;
+      lastDataTs = Date.now();
+      if (guard && guard.feed(asst.content + asst.reasoning)) haltLoop();
       scheduleRender();
     }
     function pump(){
       reader.read().then(function(r){
-        if (r.done){ resolve(); return; }
+        if (r.done){ settle(); resolve(stallReason || 'ok'); return; }
         buf += decoder.decode(r.value, { stream:true });
         var idx;
         while ((idx = buf.indexOf('\n')) >= 0){
           onLine(buf.slice(0, idx));
           buf = buf.slice(idx+1);
         }
+        if (stallReason){
+          settle();
+          resolve(stallReason);
+          return;
+        }
         pump();
-      }).catch(function(e){ reject(e); });
+      }).catch(function(e){
+        settle();
+        if (e && e.name === 'AbortError' && stallReason){
+          resolve(stallReason);   // 循环/停滞主动取消
+        } else {
+          reject(e);              // 用户停止或真实网络错误
+        }
+      });
     }
     pump();
   });

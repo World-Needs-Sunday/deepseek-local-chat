@@ -83,7 +83,17 @@ H.sendMessage = async function(){
       H.handleSendError(e, conv, asst);
     }
   } else {
-    var apiMessages = [{ role:'system', content: App.api.buildSystemPrompt() }].concat(App.api.toApiMessages(conv.messages));
+    // 上下文管理：三档窗口裁剪 + 自动摘要压缩（超出窗口的历史压缩为要点注入）
+    var digestText = null;
+    if (state.settings.ctxAutoCompress !== false){
+      digestText = await App.ctx.compress(conv, ctrl.signal);
+      if (conv.ctxDigest) App.storage.saveConvs();
+    }
+    var winMsgs = App.ctx.splitByWindow(conv.messages, App.ctx.windowSize()).inWindow;
+    var apiMessages = [{ role:'system', content: App.api.buildSystemPrompt() }];
+    if (digestText) apiMessages.push({ role:'system', content: '【对话历史摘要】（早期对话已压缩为要点，请结合使用）\n' + digestText });
+    apiMessages = apiMessages.concat(App.api.toApiMessages(winMsgs));
+
     var body = App.api.buildPayload(apiMessages, model, state.settings);
 
     try {
@@ -98,9 +108,12 @@ H.sendMessage = async function(){
         try { errJson = await resp.json(); } catch(e){}
         throw new Error(App.api.apiErrorMessage(resp.status, errJson));
       }
-      await App.api.consumeStream(resp, asst);
+      var streamReason = await App.api.consumeStream(resp, asst);
       asst.status = 'done';
       asst.sources = App.api.deriveSources(asst);
+      if (streamReason === 'loop' || streamReason === 'stall'){
+        asst.content += '\n\n> （检测到' + (streamReason === 'loop' ? '无意义重复输出' : '响应停滞') + '，已保留已生成内容并提前停止）';
+      }
     } catch(e){
       H.handleSendError(e, conv, asst);
     }
