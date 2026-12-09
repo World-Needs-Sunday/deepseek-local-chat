@@ -18,9 +18,8 @@ C.consts = {
     webSearch: false,
     superThinking: false,    // 超级思考：多智能体流水线
     maxTokens: 0,            // 单次思考最多消耗 token（含思考 token），0 = 不限
-    ctxLevel: 'high',        // 上下文窗口档位：low/mid/high（4/8/16 轮）
-    ctxAutoCompress: true,   // 超出窗口后是否自动摘要压缩
-    ctxCompressDetail: 'high'// 压缩详细度：high 尽量保留原意 / mid / low 省略次要细节
+    ctxLevel: 'high',        // 上下文窗口档位：low/mid/high（4/8/16 轮）= 压缩保护区（最近轮次永不压缩）
+    ctxAutoCompress: true    // 超出窗口后是否自动按区块压缩（增量式，参照 billion-context）
   },
   MODEL_LABEL: { 'deepseek-flash': 'V4.1 Flash', 'deepseek-v4-pro': 'V4 Pro' },
   EFFORT_LABEL: { off:'快速模式（关闭思考）', high:'思考模式（推荐）', max:'深度思考（更慢更深入）' },
@@ -42,8 +41,13 @@ C.consts = {
     { name:'输出排版', model:'pro', id:'output' }
   ],
   WEB_TOOL: [{ type:'deepseek_web_search' }],
-  CTX_LEVELS: { low: 4, mid: 8, high: 16 },            // 上下文窗口档位（轮数）
-  CTX_DETAIL_LEN: { high: 800, mid: 500, low: 300 },   // 压缩摘要目标长度（字）
+  CTX_LEVELS: { low: 4, mid: 8, high: 16 },            // 上下文窗口档位（轮数）= 压缩保护区
+  // 上文压缩（参照 billion-context：区块化 + 增量 + 三层折叠）
+  CTX_GROWTH_GATE: 3000,   // 候选段累计估算 token 达此门槛才自动压缩（未达标保留原文不发也不压）
+  CTX_T1_MAX: 30,          // tier-1 块数上限：超出折叠最旧一批为 tier-2
+  CTX_T2_MAX: 10,          // tier-2 块数上限：超出折叠为 tier-3
+  CTX_FOLD_BATCH: 10,      // 每次折叠的块数
+  CTX_SAFE_TOKENS: 24000,  // 注入上下文安全线（工具箱用量条分母，估算值）
   STALL_MS_SHORT: 60000,   // 轻环节（检索/评分/核验）停滞阈值
   STALL_MS_LONG: 90000,    // 长生成环节（制作/整合/排版）停滞阈值
   HARD_TIMEOUT_MS: 15 * 60 * 1000,   // 兜底总超时（15 分钟，正常思考不受限）
@@ -66,8 +70,7 @@ C.consts = {
     FLOOR_DECAY: 8,      // 每重试一轮下限降幅
     EXTRA_W: { 1: 0.40, 2: 0.30, 3: 0.15 },   // 附加分权重（按模块重要程度 1核心/2一般/3次要）
     RETRY_MAX: { high: 8, max: 16 }            // 每道门禁重做上限
-  },
-  CTX_MEM_MAX: 30        // 记忆条目上限（超出合并淘汰最旧）
+  }
 };
 
 /* ---------- 全局状态 ---------- */
@@ -154,5 +157,12 @@ C.sleep = function(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
 C.backoffDelay = function(retry){
   var base = 2000 * Math.pow(2, retry);
   return Math.random() * Math.min(20000, base); // full jitter（AWS 公式）
+};
+
+/* ---------- 工具箱注册表（面板容器与渲染在 tools-panel.js） ---------- */
+// 工具 = { id, name, icon, render(container) }；后续新工具只需 register 即可挂入面板
+App.tools = {
+  registry: {},
+  register: function(def){ this.registry[def.id] = def; }
 };
 })();

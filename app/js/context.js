@@ -1,7 +1,10 @@
-/* context.js —— 普通模式上下文管理（三档窗口 + 三档记忆系统）
- * 记忆 = 条目数组（标签短句 + 详情 + 档位 important/mid/low），AI 压缩生成，
- * 用户可在弹窗中移动档位/删除/改名；三档统一注入"标签+详情"（存什么注入什么）。
- * 依赖：core、api；压缩调用使用 flash（关闭思考）
+/* context.js —— 普通模式上文压缩（参照 billion-context：区块化 + 增量 + 三层折叠）
+ * 块（block）：一段连续消息折叠为一个摘要块 {blockId, tier, topic, summary,
+ *   directMessageIds, directBlockIds, effectiveMessageIds, createdAt}；
+ * 增量：只压缩"上次压缩后新增"的消息，旧块文本一生不重写（注入前缀稳定）；
+ * 三层 LSM：tier-1 块超限折叠为 tier-2，tier-2 超限折叠为 tier-3，血统链可下钻原文；
+ * 保护区：窗口内最近轮次 + 首条用户消息永不压缩；原文始终保留在 conv.messages。
+ * 依赖：core、api、storage；压缩调用使用 flash（关闭思考）。
  */
 'use strict';
 (function(){
@@ -10,7 +13,8 @@ var C = App.core;
 var X = App.ctx = {};
 var consts = C.consts;
 
-// 当前档位的窗口大小（轮数）
+/* ---------- 窗口与基础 ---------- */
+// 当前档位的窗口大小（轮数）= 保护区
 X.windowSize = function(){
   return consts.CTX_LEVELS[C.state.settings.ctxLevel] || 16;
 };
@@ -25,136 +29,354 @@ X.splitByWindow = function(messages, rounds){
   }
   return { inWindow: messages.slice(cut), overflow: messages.slice(0, cut) };
 };
-// 旧单段摘要迁移为单条"重要"记忆
-X.migrateDigest = function(conv){
-  if (conv.ctxDigest && !conv.ctxMemory){
-    var text = String(conv.ctxDigest.text || '');
-    conv.ctxMemory = {
-      items: [{ id: C.uid(), label: text.slice(0, 15) || '历史摘要', detail: text, importance: 'high', updatedAt: conv.ctxDigest.updatedAt || Date.now() }]
-    };
+// 估算 token（字符数 / 2 粗估）
+X.estTok = function(s){ return Math.round(String(s || '').length / 2); };
+X.msgText = function(m){ return String((m && m.content) || ''); };
+
+/* ---------- 迁移（旧数据结构 → blocks） ---------- */
+X.migrate = function(conv){
+  if (!conv.ctxMemory) conv.ctxMemory = {};
+  var mem = conv.ctxMemory;
+  var allIds = (conv.messages || []).map(function(m){ return m.id; });
+  // 旧单段摘要 → 单块
+  if (conv.ctxDigest){
+    var dText = String(conv.ctxDigest.text || '');
+    if (dText){
+      if (!Array.isArray(mem.blocks)) mem.blocks = [];
+      X._newBlock(mem, { topic:'历史摘要', summary:dText, msgIds: allIds });
+    }
     delete conv.ctxDigest;
   }
-  return conv.ctxMemory;
-};
-X.memoryPrompt = function(detail){
-  var dText = detail === 'low' ? 'detail 精炼（1~2 句，省略次要细节）' : (detail === 'high' ? 'detail 完整（尽量保留原意与细节）' : 'detail 适中（保留要点）');
-  return '你是对话记忆整理助手。请把以下对话历史提炼为多条独立记忆，输出 JSON 对象：{"items":[{"label":"标签短句","detail":"详情","importance":"high|mid|low"}]}。\n要求：\n1. label 为不超过 15 字的标签短句，一句话概括这条记忆（如"用户要求回答使用中文"）；\n2. ' + dText + '，必须保留时间、名称等专有信息；\n3. importance 为重要程度——high=影响后续所有回答的用户偏好/身份/长期要求；mid=与任务相关的决定与关键事实；low=次要细节/临时信息；\n4. 已有记忆要与新增内容合并去重（同一件事只保留一条，取信息更全的版本），不要简单堆叠；\n5. 只输出 JSON，不要输出其他内容。';
-};
-// 压缩输入：现有记忆（标签+详情）+ 新增溢出消息
-X.memoryInput = function(conv, overflow){
-  var parts = [];
-  if (conv.ctxMemory && conv.ctxMemory.items && conv.ctxMemory.items.length){
-    parts.push('【已有记忆】\n' + conv.ctxMemory.items.map(function(it){
-      return '[' + it.importance + '] ' + it.label + '：' + it.detail;
-    }).join('\n'));
+  // 旧三档记忆 items → 单块（标签+详情拼接为 summary）
+  if (Array.isArray(mem.items) && mem.items.length){
+    var sum = mem.items.map(function(it){ return '- ' + (it.label || '') + '：' + (it.detail || ''); }).join('\n');
+    if (sum){
+      if (!Array.isArray(mem.blocks)) mem.blocks = [];
+      X._newBlock(mem, { topic:'历史记忆', summary:sum, msgIds: allIds });
+    }
+    delete mem.items;
   }
-  parts.push('【新增对话内容】\n' + overflow.map(function(m){
-    return (m.role === 'user' ? '用户' : 'AI') + '：' + String(m.content || '').slice(0, 2000);
-  }).join('\n'));
-  return parts.join('\n\n');
+  if (!Array.isArray(mem.blocks)) mem.blocks = [];
+  delete mem.coveredThrough;   // 旧游标字段废弃（增量游标由块血统推导）
+  return mem;
 };
-X.parseItems = function(text){
+// 下一个块编号（b1、b2…，兼容旧编号续排）
+X.nextBlockId = function(mem){
+  var max = 0;
+  (mem.blocks || []).forEach(function(b){
+    var m = /^b(\d+)$/.exec(b.blockId || '');
+    if (m) max = Math.max(max, parseInt(m[1], 10));
+  });
+  return 'b' + (max + 1);
+};
+// 构造新块并 append（fold：折叠块时给 sourceIds，血统取其并集）
+X._newBlock = function(mem, f){
+  if (!Array.isArray(mem.blocks)) mem.blocks = [];   // 防御：mem 可能未经过 migrate
+  var b = {
+    blockId: X.nextBlockId(mem),
+    tier: f.tier || 1,
+    topic: String(f.topic || '').slice(0, 40),
+    summary: String(f.summary || ''),
+    directMessageIds: f.msgIds || [],
+    directBlockIds: f.sourceIds || [],
+    effectiveMessageIds: (f.msgIds || []).slice(),
+    createdAt: Date.now()
+  };
+  if (f.sourceIds && f.sourceIds.length){
+    var eff = {};
+    mem.blocks.forEach(function(x){
+      if (f.sourceIds.indexOf(x.blockId) >= 0){
+        (x.effectiveMessageIds || []).forEach(function(id){ eff[id] = 1; });
+      }
+    });
+    b.effectiveMessageIds = Object.keys(eff);
+  }
+  mem.blocks.push(b);
+  return b;
+};
+
+/* ---------- 覆盖与候选（管线：filter + recommend） ---------- */
+// 全部块覆盖的消息 id 集合
+X.effectiveIds = function(conv){
+  var set = {};
+  (conv.ctxMemory && conv.ctxMemory.blocks || []).forEach(function(b){
+    (b.effectiveMessageIds || []).forEach(function(id){ set[id] = 1; });
+  });
+  return set;
+};
+// 候选段：窗口外、未被任何块覆盖的消息，按连续轮切分（每段从 user 起）
+X.candidates = function(conv){
+  X.migrate(conv);
+  var overflow = X.splitByWindow(conv.messages, X.windowSize()).overflow;
+  if (!overflow.length) return [];
+  var covered = X.effectiveIds(conv);
+  var fresh = overflow.filter(function(m){ return !covered[m.id]; });
+  if (!fresh.length) return [];
+  var segs = [], cur = null;
+  for (var i = 0; i < fresh.length; i++){
+    var m = fresh[i];
+    if (m.role === 'user' || !cur){
+      if (cur) segs.push(cur);
+      cur = { msgs: [m], startId: m.id, endId: m.id, estTokens: X.estTok(X.msgText(m)) };
+    } else {
+      cur.msgs.push(m); cur.endId = m.id; cur.estTokens += X.estTok(X.msgText(m));
+    }
+  }
+  if (cur) segs.push(cur);
+  // 每段附轮号范围（user 消息序数）
+  segs.forEach(function(s){ s.rounds = X._msgsRounds(conv, s.msgs); });
+  return segs;
+};
+// 消息序号 → user 轮号（从 1 起；非 user 消息返回 -1）
+X.roundNo = function(conv, id){
+  var no = 0;
+  for (var i = 0; i < conv.messages.length; i++){
+    if (conv.messages[i].role === 'user') no++;
+    if (conv.messages[i].id === id) return no;
+  }
+  return -1;
+};
+// 一组消息覆盖的轮号范围（无 user 消息返回 null）
+X._msgsRounds = function(conv, msgs){
+  var nos = [];
+  msgs.forEach(function(m){
+    var n = X.roundNo(conv, m.id);
+    if (n > 0) nos.push(n);
+  });
+  if (!nos.length) return null;
+  nos.sort(function(a,b){ return a-b; });
+  return { from: nos[0], to: nos[nos.length - 1] };
+};
+// 块覆盖的轮号范围（tier≥2 用血统 effectiveMessageIds 推导）
+X.blockRounds = function(conv, b){
+  var ids = (b.effectiveMessageIds || []).slice();
+  var nos = [];
+  for (var i = 0; i < conv.messages.length; i++){
+    if (conv.messages[i].role === 'user' && ids.indexOf(conv.messages[i].id) >= 0){
+      var n = X.roundNo(conv, conv.messages[i].id);
+      if (n > 0) nos.push(n);
+    }
+  }
+  if (!nos.length) return null;
+  nos.sort(function(a,b){ return a-b; });
+  return { from: nos[0], to: nos[nos.length - 1] };
+};
+
+/* ---------- 压缩执行（compress：折叠候选段 → 摘要块） ---------- */
+X.compressPrompt = function(){
+  return '你是对话历史压缩助手。把输入中的每段对话折叠为一个独立区块摘要，输出 JSON：{"blocks":[{"topic":"区块主题（≤20字，可空字符串）","summary":"详细摘要"}]}。\n要求：\n1. 每个「=== 段 N ===」对应输出数组中的一个块，按顺序一一对应，不要合并或拆分；\n2. summary 为详细摘要（200~600 字）：必须保留时间、日期、人名、产品名、数字、代码关键行与命令、明确的决定与结论、用户的偏好与要求；省略寒暄与重复内容；\n3. 已有区块已覆盖的信息不要重复写入新块，只写新增内容；\n4. 判断标准：如果后续对话还需要这段内容（做决定、写代码、回答问题），就必须保留；\n5. 只输出 JSON，不要输出其他内容。';
+};
+X.parseBlocks = function(text){
   var t = String(text || '').replace(/^```(json)?\s*/,'').replace(/```\s*$/,'').trim();
   try {
     var o = JSON.parse(t);
-    if (o && Array.isArray(o.items)){
-      var items = [];
-      for (var i=0;i<o.items.length;i++){
-        var it = o.items[i];
-        if (!it || !it.label) continue;
-        items.push({
-          id: C.uid(),
-          label: String(it.label).slice(0, 20),
-          detail: String(it.detail || it.label),
-          importance: (it.importance === 'high' || it.importance === 'low') ? it.importance : 'mid',
-          updatedAt: Date.now()
-        });
+    if (o && Array.isArray(o.blocks)){
+      var out = [];
+      for (var i = 0; i < o.blocks.length; i++){
+        var b = o.blocks[i];
+        if (!b || !b.summary) continue;
+        out.push({ topic: String(b.topic || '').slice(0, 40), summary: String(b.summary) });
       }
-      if (items.length) return items;
+      if (out.length) return out;
     }
   } catch(e){}
   return null;
 };
-X.capItems = function(items){
-  if (items.length <= consts.CTX_MEM_MAX) return items;
-  // 超出上限：保留最近的，最旧的合并进最相近条目
-  return items.slice(items.length - consts.CTX_MEM_MAX);
-};
-// 自动压缩：窗口外有新消息时触发；失败降级保留旧记忆，不阻塞发送
-X.compress = async function(conv, signal){
-  X.migrateDigest(conv);
-  var split = X.splitByWindow(conv.messages, X.windowSize());
-  var overflow = split.overflow;
-  if (!overflow.length) return;
-  var lastId = overflow[overflow.length - 1].id;
-  if (conv.ctxMemory && conv.ctxMemory.coveredThrough === lastId) return;   // 已覆盖到最新
-  var input = X.memoryInput(conv, overflow);
+// 压缩指定候选段（手动/自动共用）；成功 append 块并检查三层折叠；失败保留旧块
+X.compressRanges = async function(conv, ranges, signal){
+  if (!ranges || !ranges.length || X._busy) return false;
+  X._busy = true;
   try {
-    var res = await App.api.superStageCall([{ role:'system', content: X.memoryPrompt(C.state.settings.ctxCompressDetail || 'high') }, { role:'user', content: C.truncText(input, 30000) }], { model:'deepseek-flash', noThinking: true, json: true, stageId: 'digest', signal: signal, stallMs: consts.STALL_MS_SHORT, applyMaxTokens: false });
-    var items = X.parseItems(res.content);
-    if (items){
-      conv.ctxMemory = { items: X.capItems(items), coveredThrough: lastId, updatedAt: Date.now() };
+    var mem = X.migrate(conv);
+    var bg = mem.blocks.map(function(b){
+      return '[' + b.blockId + '] ' + (b.topic ? b.topic + '：' : '') + b.summary.slice(0, 120);
+    }).join('\n');
+    var input = '';
+    if (bg) input += '【已有区块摘要（背景，避免重复）】\n' + bg + '\n\n';
+    input += '【待压缩对话段】\n' + ranges.map(function(r, i){
+      return '=== 段 ' + (i + 1) + '（消息 ' + r.startId + ' ~ ' + r.endId + '，约 ' + r.estTokens + ' token）===\n'
+        + r.msgs.map(function(m){
+          return (m.role === 'user' ? '用户' : 'AI') + '：' + C.truncText(X.msgText(m), 2000);
+        }).join('\n');
+    }).join('\n\n');
+    var res = await App.api.superStageCall([
+      { role:'system', content: X.compressPrompt() },
+      { role:'user', content: C.truncText(input, 40000) }
+    ], { model:'deepseek-flash', noThinking:true, json:true, stageId:'acp', signal:signal, stallMs:consts.STALL_MS_SHORT, applyMaxTokens:false });
+    var out = X.parseBlocks(res.content);
+    if (!out || !out.length) return false;
+    var n = Math.min(out.length, ranges.length);
+    for (var i = 0; i < n; i++){
+      X._newBlock(mem, {
+        topic: out[i].topic, summary: out[i].summary,
+        msgIds: ranges[i].msgs.map(function(m){ return m.id; })
+      });
     }
-  } catch(e){}
-};
-// 每轮注入文本：三档统一"标签+详情"（存什么注入什么），档位仅用于分区展示
-X.memoryText = function(conv){
-  X.migrateDigest(conv);
-  var items = (conv.ctxMemory && conv.ctxMemory.items) || [];
-  if (!items.length) return null;
-  var groups = { high: [], mid: [], low: [] };
-  for (var i=0;i<items.length;i++) groups[items[i].importance || 'mid'].push(items[i]);
-  var names = { high: '记忆·重要', mid: '记忆·比较重要', low: '记忆·不太重要' };
-  var lines = ['【对话记忆】（由早期对话压缩而来，请结合使用）'];
-  for (var k=0;k<['high','mid','low'].length;k++){
-    var g = groups[['high','mid','low'][k]];
-    if (!g.length) continue;
-    lines.push('【' + names[['high','mid','low'][k]] + '】');
-    for (var j=0;j<g.length;j++) lines.push('- ' + g[j].label + '：' + g[j].detail);
+    mem.updatedAt = Date.now();
+    App.storage.saveConvs();
+    await X.mergeBlocks(conv, signal);   // 三层折叠（在 _busy 保护下串行执行）
+    return true;
+  } catch(e){
+    return false;
+  } finally {
+    X._busy = false;
   }
+};
+
+/* ---------- 三层折叠（sync-blocks：T1→T2→T3） ---------- */
+// tier-1 超限 → 折叠最旧一批为 tier-2；tier-2 超限 → 折叠为 tier-3
+X.mergeBlocks = async function(conv, signal){
+  var mem = X.migrate(conv);
+  var t1 = mem.blocks.filter(function(b){ return b.tier === 1; });
+  if (t1.length > consts.CTX_T1_MAX){
+    return await X._foldTier(conv, t1.slice(0, consts.CTX_FOLD_BATCH), signal);
+  }
+  var t2 = mem.blocks.filter(function(b){ return b.tier === 2; });
+  if (t2.length > consts.CTX_T2_MAX){
+    return await X._foldTier(conv, t2.slice(0, consts.CTX_FOLD_BATCH), signal);
+  }
+  return false;
+};
+// 把一批块折叠为一个更高层块（摘要的摘要），保留血统；失败保留现状
+X._foldTier = async function(conv, sources, signal){
+  var input = sources.map(function(b){
+    return '[' + b.blockId + '] ' + (b.topic ? '主题：' + b.topic + '\n' : '') + b.summary;
+  }).join('\n\n');
+  try {
+    var res = await App.api.superStageCall([
+      { role:'system', content: '你是对话历史分层压缩助手。把多个区块摘要折叠为一条更高层的合并摘要，输出 JSON：{"topic":"概括主题（≤20字，可空字符串）","summary":"合并摘要"}。要求：合并后必须保留时间、名称、数字、决定、用户偏好、代码关键行等关键信息；信息去重；只输出 JSON。' },
+      { role:'user', content: C.truncText(input, 40000) }
+    ], { model:'deepseek-flash', noThinking:true, json:true, stageId:'acp', signal:signal, stallMs:consts.STALL_MS_SHORT, applyMaxTokens:false });
+    var t = String(res.content || '').replace(/^```(json)?\s*/,'').replace(/```\s*$/,'').trim();
+    var o = JSON.parse(t);
+    var summary = String((o && o.summary) || '');
+    if (!summary) return false;
+    var mem = X.migrate(conv);
+    var sourceIds = sources.map(function(b){ return b.blockId; });
+    var newId = X.nextBlockId(mem);
+    mem.blocks = mem.blocks.filter(function(b){ return sourceIds.indexOf(b.blockId) < 0; });
+    mem.blocks.push({
+      blockId: newId,
+      tier: sources[0].tier + 1,
+      topic: String((o && o.topic) || '').slice(0, 40),
+      summary: summary,
+      directMessageIds: [],
+      directBlockIds: sourceIds,
+      effectiveMessageIds: X._effOf(sources),
+      createdAt: Date.now()
+    });
+    mem.updatedAt = Date.now();
+    App.storage.saveConvs();
+    return true;
+  } catch(e){
+    return false;
+  }
+};
+X._effOf = function(blocks){
+  var eff = {};
+  blocks.forEach(function(b){
+    (b.effectiveMessageIds || []).forEach(function(id){ eff[id] = 1; });
+  });
+  return Object.keys(eff);
+};
+
+/* ---------- 每轮管线（发送前入口：growth-gate → 自动压缩） ---------- */
+X.prepare = async function(conv, signal){
+  if (C.state.settings.ctxAutoCompress === false) return false;
+  var segs = X.candidates(conv);
+  if (!segs.length) return false;
+  var total = 0;
+  segs.forEach(function(s){ total += s.estTokens; });
+  if (total < consts.CTX_GROWTH_GATE) return false;   // 增量未达门槛：不压（原文也在窗口外，不发送）
+  return await X.compressRanges(conv, segs, signal);
+};
+
+/* ---------- 注入文本（prune 后的可见视图） ---------- */
+// 块摘要按 tier 升序、同 tier 按 createdAt 升序 → 只增不改、前缀稳定
+X.memoryText = function(conv){
+  X.migrate(conv);
+  var blocks = (conv.ctxMemory.blocks || []).slice().sort(function(a,b){
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    return a.createdAt - b.createdAt;
+  });
+  if (!blocks.length) return null;
+  var lines = ['【历史压缩摘要】（早期对话已按区块压缩，如需细节可要求展开对应编号区块）'];
+  blocks.forEach(function(b){
+    lines.push('[' + b.blockId + ']' + (b.topic ? ' ' + b.topic : ''));
+    lines.push(b.summary);
+  });
   return lines.join('\n');
 };
-// 手动操作：移动档位 / 删除 / 改名
-X.moveItem = function(conv, id, importance){
-  var items = (conv.ctxMemory && conv.ctxMemory.items) || [];
-  for (var i=0;i<items.length;i++){
-    if (items[i].id === id){ items[i].importance = (importance === 'high' || importance === 'low') ? importance : 'mid'; items[i].updatedAt = Date.now(); return true; }
-  }
-  return false;
+
+/* ---------- 查看/搜索（decompress / search_context 的数据面） ---------- */
+// 块的原文（tier-1：directMessageIds 对应消息；tier≥2：directMessageIds 为空）
+X.blockMessages = function(conv, blockId){
+  X.migrate(conv);
+  var b = null;
+  conv.ctxMemory.blocks.forEach(function(x){ if (x.blockId === blockId) b = x; });
+  if (!b) return null;
+  var ids = {};
+  (b.directMessageIds || []).forEach(function(id){ ids[id] = 1; });
+  return { block: b, messages: conv.messages.filter(function(m){ return ids[m.id]; }) };
 };
-X.removeItem = function(conv, id){
-  if (!conv.ctxMemory) return false;
-  var before = conv.ctxMemory.items.length;
-  conv.ctxMemory.items = conv.ctxMemory.items.filter(function(it){ return it.id !== id; });
-  return conv.ctxMemory.items.length !== before;
+// 块列表按 tier 分组排序（供面板）
+X.sortedBlocks = function(conv){
+  X.migrate(conv);
+  return conv.ctxMemory.blocks.slice().sort(function(a,b){
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    return a.createdAt - b.createdAt;
+  });
 };
-X.renameItem = function(conv, id, label){
-  label = String(label || '').trim();
-  if (!label) return false;
-  var items = (conv.ctxMemory && conv.ctxMemory.items) || [];
-  for (var i=0;i<items.length;i++){
-    if (items[i].id === id){ items[i].label = label.slice(0, 20); items[i].updatedAt = Date.now(); return true; }
-  }
-  return false;
+// 关键词过滤（匹配 topic + summary）
+X.searchBlocks = function(conv, q){
+  var all = X.sortedBlocks(conv);
+  q = String(q || '').trim().toLowerCase();
+  if (!q) return all;
+  return all.filter(function(b){
+    return (b.topic + '\n' + b.summary).toLowerCase().indexOf(q) >= 0;
+  });
 };
-// 查看上下文（供 UI 弹窗）
+
+/* ---------- 状态概览（acp_status 的数据面，供工具箱面板） ---------- */
 X.inspect = function(conv){
-  X.migrateDigest(conv);
+  X.migrate(conv);
   var win = X.windowSize();
   var split = X.splitByWindow(conv.messages, win);
-  var totalChars = 0;
-  conv.messages.forEach(function(m){ totalChars += (m.content || '').length + (m.reasoning || '').length; });
+  var segs = X.candidates(conv);
+  var pending = 0;
+  segs.forEach(function(s){ pending += s.estTokens; });
+  var blocks = X.sortedBlocks(conv);
+  var stats = { t1: 0, t2: 0, t3: 0 };
+  blocks.forEach(function(b){ if (b.tier === 1) stats.t1++; else if (b.tier === 2) stats.t2++; else stats.t3++; });
+  var covered = X.effectiveIds(conv);
+  var covTok = 0, winTok = 0, blockTok = 0;
+  conv.messages.forEach(function(m){
+    var t = X.estTok(X.msgText(m));
+    if (covered[m.id]) covTok += t;
+  });
+  split.inWindow.forEach(function(m){ winTok += X.estTok(X.msgText(m)); });
+  blocks.forEach(function(b){ blockTok += X.estTok(b.topic + b.summary); });
+  var injectTok = winTok + blockTok;
   return {
     level: C.state.settings.ctxLevel,
     rounds: win,
     totalMsgs: conv.messages.length,
     inWindow: split.inWindow.length,
     overflow: split.overflow.length,
-    items: ((conv.ctxMemory && conv.ctxMemory.items) || []).slice().sort(function(a,b){ return b.updatedAt - a.updatedAt; }),
-    memoryUpdatedAt: (conv.ctxMemory && conv.ctxMemory.updatedAt) || null,
+    blocks: blocks,
+    candidates: segs,
+    pendingTokens: pending,
+    stats: {
+      t1: stats.t1, t2: stats.t2, t3: stats.t3,
+      coveredTokens: covTok,
+      blockTokens: blockTok,
+      savedPct: covTok > 0 ? Math.max(0, Math.round((1 - blockTok / covTok) * 100)) : 0,
+      injectTokens: injectTok,
+      safeTokens: consts.CTX_SAFE_TOKENS,
+      usage: Math.min(1, injectTok / consts.CTX_SAFE_TOKENS)
+    },
     autoCompress: C.state.settings.ctxAutoCompress !== false,
-    detail: C.state.settings.ctxCompressDetail || 'high',
-    estTokens: Math.round(totalChars / 2)
+    updatedAt: conv.ctxMemory.updatedAt || null
   };
 };
 })();

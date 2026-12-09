@@ -83,11 +83,10 @@ H.sendMessage = async function(){
       H.handleSendError(e, conv, asst);
     }
   } else {
-    // 上下文管理：三档窗口裁剪 + 三档记忆（超出窗口的历史提炼为标签化记忆注入）
+    // 上下文管理：billion-context 式区块压缩（窗口=保护区；窗口外增量达门槛自动折叠为区块摘要注入）
     var digestText = null;
     if (state.settings.ctxAutoCompress !== false){
-      await App.ctx.compress(conv, ctrl.signal);
-      if (conv.ctxMemory) App.storage.saveConvs();
+      await App.ctx.prepare(conv, ctrl.signal);
       digestText = App.ctx.memoryText(conv);
     }
     var winMsgs = App.ctx.splitByWindow(conv.messages, App.ctx.windowSize()).inWindow;

@@ -59,6 +59,10 @@
         </div>
       </div>
       <div id="top-controls">
+        <button class="icon-btn" id="btn-tools" title="工具箱：上下文压缩（查看区块/搜索/解压原文/手动压缩），后续工具也会放在这里">
+          <svg width="17" height="17" viewBox="0 0 16 16" fill="none"><rect x="1.5" y="1.5" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.3"/><rect x="9" y="1.5" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.3"/><rect x="1.5" y="9" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.3"/><rect x="9" y="9" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.3"/></svg>
+          <span class="tools-badge" style="display:none"></span>
+        </button>
         <select id="model-select" title="选择模型">
           <option value="deepseek-flash">V4.1 Flash（快 · 支持图片/联网）</option>
           <option value="deepseek-v4-pro">V4 Pro（强 · 纯文本）</option>
@@ -125,16 +129,11 @@
         <option value="mid">中：最近 8 轮</option>
         <option value="high">高：最近 16 轮（保留更多上下文）</option>
       </select>
-      <div class="hint">超出窗口的早期对话将按下方方式处理。</div>
+      <div class="hint">窗口内的最近对话原文保留、永不压缩（保护区）；超出窗口的早期对话按下方方式处理。</div>
       <div class="ctx-row">
         <label class="ctx-check"><input type="checkbox" id="ctx-auto-input"> 自动压缩早期对话</label>
-        <select id="ctx-detail-input" title="压缩详细度">
-          <option value="high">高：尽量保留原意</option>
-          <option value="mid">中：保留要点</option>
-          <option value="low">低：省略次要细节</option>
-        </select>
       </div>
-      <div class="hint">开启后，超出窗口的历史会自动摘要成一段要点注入每轮对话；可在下方查看当前摘要内容。</div>
+      <div class="hint">开启后，窗口外新增内容达到一定量时自动按「区块」折叠为摘要注入每轮对话（增量式，已压缩的区块不再改写）；可在顶栏「工具 → 上下文压缩」查看区块、搜索、解压原文或手动压缩。</div>
       <button class="btn" id="btn-ctx-view" style="margin-top:8px">查看当前上下文</button>
     </div>
     <div id="modal-actions">
@@ -156,14 +155,17 @@
 <div id="research-mask">
   <div id="research-box"></div>
 </div>
-<div id="ctx-mask">
-  <div id="ctx-box">
-    <h3>当前上下文</h3>
-    <div id="ctx-info"></div>
-    <div id="ctx-actions">
-      <button class="btn primary" id="btn-ctx-close">关闭</button>
+<div id="tools-mask">
+  <aside id="tools-panel">
+    <div class="tools-head">
+      <span>工具箱</span>
+      <button class="icon-btn" id="tools-close" title="关闭面板">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      </button>
     </div>
-  </div>
+    <div id="tools-tabs"></div>
+    <div id="tools-body"></div>
+  </aside>
 </div>
 <div id="imp-mask">
   <div id="imp-box">
@@ -187,6 +189,7 @@
 <script src="js/attachments.js"></script>
 <script src="js/api.js"></script>
 <script src="js/context.js"></script>
+<script src="js/tools-panel.js"></script>
 <script src="js/research.js"></script>
 <script src="js/chat.js"></script>
 <script src="js/super-pipeline.js"></script>
