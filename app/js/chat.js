@@ -135,7 +135,16 @@ H.sendMessage = async function(){
   state.activeAbort = null;
   App.ui.updateBusyUI();
   App.storage.saveConvs();
-  App.ui.renderAll();
+  // 增量收尾：只完整渲染当前消息（不再全量重建全部历史，避免长对话每次回答完都卡顿）
+  var stillLast = conv.messages.length && conv.messages[conv.messages.length - 1] === asst;
+  if (stillLast){
+    App.ui.renderSidebar();
+    App.ui.renderTopbar();
+    if (asst.kind === 'super') App.superUi.updateSuperUI(asst);   // super 头部状态收尾（运行中 → 完成）
+    App.ui.updateLiveMsg(asst);   // status 已为 done → 一次性完整 markdown 渲染
+  } else {
+    App.ui.renderAll();   // 消息被弹出等异常路径：全量重建
+  }
   App.ui.autosize();
 };
 H.handleSendError = function(e, conv, asst){

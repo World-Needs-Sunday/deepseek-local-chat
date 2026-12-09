@@ -511,12 +511,19 @@ P.consumeStream = function(resp, asst, opts){
       finished = true;
       clearInterval(timer);
     }
-    var rafPending = false;
+    var rafPending = false, lastRenderTs = 0;
     function scheduleRender(){
       if (rafPending) return;
       rafPending = true;
       requestAnimationFrame(function(){
         rafPending = false;
+        // 渲染节流：至少间隔 150ms 才渲染一次（流式期间为纯文本轻量渲染，成本低）
+        var now = Date.now();
+        if (now - lastRenderTs < 150){
+          scheduleRender();
+          return;
+        }
+        lastRenderTs = now;
         App.ui.updateLiveMsg(asst);
         if (App.ui.nearBottom()) App.ui.scrollToBottom(false);
       });

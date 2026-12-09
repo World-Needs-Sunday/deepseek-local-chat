@@ -223,23 +223,53 @@ U.msgActions = function(m){
 U.updateLiveMsg = function(m){
   var el = state.liveEls[m.id];
   if (!el) return;
-  if (el.reasoningBody) el.reasoningBody.textContent = m.reasoning;
-  if (el.contentEl){
-    if (m.content){
-      el.contentEl.className = 'msg-content md';
-      el.contentEl.innerHTML = App.md.renderMarkdown(m.content);
-    } else {
-      el.contentEl.className = 'msg-content';
-      el.contentEl.innerHTML = '<span class="typing"><i></i><i></i><i></i></span>';
+  // 思考区：折叠时跳过更新；展开时按独立节流做文本节点增量追加（成本 O(增量)）
+  if (el.reasoningBody && m.reasoning && el.reasoningWrap && el.reasoningWrap.classList.contains('open')){
+    var now = Date.now();
+    if (!el._lastReasonTs || now - el._lastReasonTs >= 800){
+      el._lastReasonTs = now;
+      if (m.reasoning.length < (el._reasonLen || 0)){ el.reasoningBody.textContent = ''; el._reasonLen = 0; }
+      if (m.reasoning.length > (el._reasonLen || 0)){
+        el.reasoningBody.appendChild(document.createTextNode(m.reasoning.slice(el._reasonLen || 0)));
+        el._reasonLen = m.reasoning.length;
+      }
     }
   }
-  if (el.reasoningWrap && m.reasoning) el.reasoningWrap.classList.add('open');
-  if (el.statusEl){
+  if (el.contentEl){
+    if (m.content){
+      if (m.status === 'streaming'){
+        // 流式期间：纯文本轻量渲染，只追加增量文本节点（不跑 markdown/KaTeX/高亮）
+        el._typing = false;
+        el.contentEl.className = 'msg-content md streaming';
+        if (m.content.length < (el._streamLen || 0)){ el.contentEl.textContent = ''; el._streamLen = 0; }
+        if (m.content.length > (el._streamLen || 0)){
+          el.contentEl.appendChild(document.createTextNode(m.content.slice(el._streamLen || 0)));
+          el._streamLen = m.content.length;
+        }
+      } else {
+        // 流结束：一次性完整渲染（markdown/KaTeX/高亮），并收尾思考区与状态区
+        el._streamLen = m.content.length;
+        el.contentEl.className = 'msg-content md';
+        el.contentEl.innerHTML = App.md.renderMarkdown(m.content);
+        if (el.reasoningWrap) el.reasoningWrap.classList.remove('open');
+        if (el.reasoningTitle) el.reasoningTitle.textContent = m._continued ? '思考过程（部分，因达到上限被截断）' : '思考过程';
+        if (el.reasoningIco) el.reasoningIco.classList.add('done');
+        if (el.statusEl) el.statusEl.style.display = 'none';
+      }
+    } else {
+      el.contentEl.className = 'msg-content';
+      // typing 占位只在首次建立，避免每帧重建打断 CSS 动画
+      if (!el._typing){ el.contentEl.innerHTML = '<span class="typing"><i></i><i></i><i></i></span>'; el._typing = true; }
+    }
+  }
+  if (el.reasoningWrap && m.reasoning && m.status === 'streaming') el.reasoningWrap.classList.add('open');
+  if (el.statusEl && m.status === 'streaming'){
+    el.statusEl.style.display = '';
     var last = m.searchEvents[m.searchEvents.length-1];
-    if (last && !m.content){
-      el.statusEl.innerHTML = '<span class="spin"></span><span>'+C.escapeHtml(App.api.searchStatusText(last))+'</span>';
-    } else if (el.statusEl){
-      el.statusEl.innerHTML = '<span class="spin"></span><span>正在生成回答……</span>';
+    var stTxt = (last && !m.content) ? App.api.searchStatusText(last) : '正在生成回答……';
+    if (el._statusText !== stTxt){
+      el._statusText = stTxt;
+      el.statusEl.innerHTML = '<span class="spin"></span><span>'+C.escapeHtml(stTxt)+'</span>';
     }
   }
 };
@@ -614,9 +644,16 @@ U.bindEvents = function(){
     if (rHead){
       var wrap = rHead.closest('.reasoning');
       wrap.classList.toggle('open');
-      var t = rHead.querySelector('.r-title');
-      if (t && t.textContent === '思考过程'){
-        // 保持标题不变
+      // 展开时立即同步最新思考文本（流式期间思考区默认折叠不更新，展开补一次全量）
+      if (wrap.classList.contains('open')){
+        var mEl = rHead.closest('.msg');
+        var mId = mEl && mEl.getAttribute('data-id');
+        var liveMsg = mId && state.liveEls[mId];
+        var cMsg = mId && App.storage.currentConv() && App.storage.currentConv().messages.find(function(x){ return x.id === mId; });
+        if (liveMsg && cMsg && liveMsg.reasoningBody){
+          liveMsg.reasoningBody.textContent = cMsg.reasoning || '';
+          liveMsg._reasonLen = (cMsg.reasoning || '').length;   // 对齐增量游标，避免重复追加
+        }
       }
       return;
     }

@@ -73,6 +73,8 @@ input,select,textarea{font-family:inherit;font-size:14px;color:var(--text)}
 .msg-name .m-model{font-size:11px;background:#f0f1f5;padding:1px 7px;border-radius:5px}
 .msg-content{line-height:1.75;word-break:break-word;font-size:14.5px}
 .msg.user .msg-content{line-height:1.65}
+/* 流式期间纯文本轻量渲染：保留换行等宽显示，结束后切换完整 markdown 渲染 */
+.msg-content.streaming{white-space:pre-wrap}
 .msg-actions{position:absolute;top:6px;right:0;display:none;gap:2px;background:#fff;border:1px solid var(--border);border-radius:7px;padding:2px;box-shadow:0 2px 8px rgba(0,0,0,.05)}
 .msg:hover .msg-actions{display:flex}
 .msg.has-stop .msg-actions{display:flex;position:static;margin-top:8px;border:none;background:none;box-shadow:none;padding:0}
