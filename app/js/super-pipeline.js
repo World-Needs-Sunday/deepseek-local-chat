@@ -599,11 +599,11 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
         App.ui.toast('思考达到上限，已自动换用 Flash 直接生成结果');
         var cont = await App.api.continueTruncated(iMsgs, asst.reasoning, ctrl.signal, asst.super.trace);
         var contText = String(cont.content || '').trim();
-        asst.content = contText ? (contText + '\n\n> （思考达到上限，已由 Flash 基于思考直接生成结果）') : '> （思考达到上限，续写失败，请调高上限后重试）';
+        asst.content = contText || '> （续写失败，请调高上限后重试）';
         addUsage(cont.usage);
       } catch(e){
         if (App.api.isUserAbort(e)) throw e;
-        asst.content = '> （思考达到上限，续写失败，请调高上限后重试）';
+        asst.content = '> （续写失败，请调高上限后重试）';
       }
     } else if (outReason === 'loop' || outReason === 'stall'){
       asst.content += '\n\n> （检测到' + (outReason === 'loop' ? '无意义重复输出' : '响应停滞') + '，已保留已生成内容并提前停止）';
