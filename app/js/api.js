@@ -16,10 +16,6 @@ P.buildSystemPrompt = function(){
   if (sp) parts.push('【用户对 AI 的要求（长期记忆），请在每一轮对话中都严格遵守】\n'+sp);
   parts.push('【环境信息】今天是 '+C.nowDateStr()+'。当回答涉及"今天、现在、最近"等时间相关问题时，请以该日期时间为准；联网搜索时也请使用该日期。');
   parts.push('【数学公式排版规范（输出公式时必须严格遵守，否则公式会渲染失败）】\n'+C.RENDER_RULES);
-  var maxTok = parseInt(state.settings.maxTokens, 10);
-  if (maxTok > 0){
-    parts.push('【输出长度要求】本次回答请控制在 '+maxTok+' token 以内；优先输出完整核心内容与结论，细节、示例、格式可酌情省略；宁可不完整也要保证核心结论完整。');
-  }
   return parts.join('\n\n');
 };
 P.toApiMessages = function(msgs){

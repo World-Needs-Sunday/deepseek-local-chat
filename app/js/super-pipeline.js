@@ -561,10 +561,6 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
     asst.super.flow.nodes[integIdx + 2].status = 'running'; asst.super.flow.nodes[integIdx + 2].tries = 1;
     App.superUi.updateSuperUI(asst);
     var iSys = env + '\n\n你是输出编辑。请把整合成品排版为最终回答：内容以整合成品为准，按《需求评价报告》检查完整性，用清晰的 Markdown 排版；成品末尾如有参考来源，请保留为"参考来源"列表。\n'
-      + (function(){
-          var mt = parseInt(state.settings.maxTokens, 10);
-          return mt > 0 ? '【输出长度要求】本次回答请控制在 ' + mt + ' token 以内；优先输出完整核心内容与结论，细节、示例、格式可酌情省略。\n' : '';
-        })()
       + '\n输出格式要求（必须遵守）：\n1. 使用多级标题与分点组织内容，层级清晰，禁止大段连续文字；\n2. 段落之间空行分隔，关键信息优先用列表或表格；\n3. 代码块必须注明语言；\n4. 公式按《数学公式排版规范》书写；\n5. 参考来源逐条换行列出（每条一行：序号 + 标题 + 链接），不要把网页中的表格或样式标签粘进正文；\n6. 输出前自查一遍：确认所有标题、列表、表格、代码块、公式均可正常渲染，无错乱标记。\n直接输出最终回答正文。';
     var iMsgs = [{ role:'system', content: iSys }, { role:'user', content: '《需求评价报告》：\n' + reqRes.content + '\n\n执行方案：\n' + planSummary + '\n\n整合成品：\n' + bestInteg.content + '\n\n来源列表：\n' + S.sourcesText(ctx.allSources.slice(0, 12)) }];
     if (hasImages) iMsgs.push({ role:'user', content: S.userContentBlocks(userMsg, true) });
