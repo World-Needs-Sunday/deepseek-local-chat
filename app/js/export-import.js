@@ -184,7 +184,9 @@ D.importConvsFromJSON = function(text){
               questions: Array.isArray(m.super.research.questions) ? m.super.research.questions : [],
               answers: Array.isArray(m.super.research.answers) ? m.super.research.answers : [],
               phase: (typeof m.super.research.phase === 'string') ? m.super.research.phase : 'done'
-            } : null
+            } : null,
+            trace: Array.isArray(m.super.trace) ? m.super.trace : [],
+            traceEvents: Array.isArray(m.super.traceEvents) ? m.super.traceEvents : []
           };
         }
         nm.status = 'done';

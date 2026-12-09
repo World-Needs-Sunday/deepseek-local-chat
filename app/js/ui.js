@@ -210,7 +210,8 @@ U.msgActions = function(m){
   if (m.kind === 'super' && m.content && m.super && m.super.artifacts && Object.keys(m.super.artifacts).length){
     h += '<button class="icon-btn" data-superout="'+m.id+'" title="下载输出文件（Markdown）"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M4 1.5h5.5L13 5v9a1 1 0 01-1 1H4a1 1 0 01-1-1v-11a1 1 0 011-1z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M8 6.5v4M6.5 8.8L8 10.5l1.5-1.7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>'
       + '<button class="icon-btn" data-superproc="'+m.id+'" title="下载思考过程（Markdown）"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 2.5h7l3 3V13.5H3v-11z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M5.5 8h5M5.5 10.5h5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></button>'
-      + '<button class="icon-btn" data-superstages="'+m.id+'" title="下载调研步骤（Markdown）"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M4 2.5h5l3 3V13.5H4v-11z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M6 8h4M6 10.5h4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></button>';
+      + '<button class="icon-btn" data-superstages="'+m.id+'" title="下载调研步骤（Markdown）"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M4 2.5h5l3 3V13.5H4v-11z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M6 8h4M6 10.5h4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></button>'
+      + '<button class="icon-btn" data-supertrace="'+m.id+'" title="下载调度记录（Markdown）"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><rect x="2.5" y="2.5" width="11" height="11" rx="2" stroke="currentColor" stroke-width="1.2"/><path d="M5.5 7.5h5M5.5 10h3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></button>';
   }
   if (App.resume.hasSuperStop(m)){
     h += '<button class="icon-btn" data-resume="'+m.id+'" title="继续执行：从断点恢复流水线（已完成阶段跳过，再次点击确认）"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M4.5 2.5l8 5.5-8 5.5v-11z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg></button>';
@@ -449,7 +450,7 @@ U.runUserResearch = function(userMsg, asst, signal){
         if (round === 1 && effort === 'max'){
           // max 档：基于第一轮回答追问第二轮
           U.renderResearchLoading();
-          App.research.genQuestions(userText, allAnswers, 2, signal).then(function(r2){
+          App.research.genQuestions(userText, allAnswers, 2, signal, asst.super.trace).then(function(r2){
             if (aborted){ finish(null); return; }
             if (r2 && r2.questions && r2.questions.length) showRound(r2.questions, 2);
             else finish(allAnswers);
@@ -466,7 +467,7 @@ U.runUserResearch = function(userMsg, asst, signal){
       };
     }
     U.renderResearchLoading();
-    App.research.genQuestions(userText, null, 1, signal).then(function(r1){
+    App.research.genQuestions(userText, null, 1, signal, asst.super.trace).then(function(r1){
       if (aborted){ finish(null); return; }
       if (!r1 || !r1.questions || !r1.questions.length){ finish([]); return; }   // 生成失败 → 跳过调研直接开始
       showRound(r1.questions, 1);
@@ -609,6 +610,8 @@ U.bindEvents = function(){
     if (spBtn){ App.superFiles.downloadSuperProcess(spBtn.getAttribute('data-superproc')); return; }
     var ssBtn = e.target.closest('[data-superstages]');
     if (ssBtn){ App.superFiles.downloadSuperStages(ssBtn.getAttribute('data-superstages')); return; }
+    var stBtn = e.target.closest('[data-supertrace]');
+    if (stBtn){ App.superFiles.downloadSuperTrace(stBtn.getAttribute('data-supertrace')); return; }
     var partBtn = e.target.closest('[data-superpart]');
     if (partBtn){ App.superFiles.downloadSuperPartial(partBtn.getAttribute('data-superpart')); return; }
     var resumeBtn = e.target.closest('[data-resume]');

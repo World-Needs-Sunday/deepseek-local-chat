@@ -9,7 +9,7 @@ var C = App.core;
 var R = App.research = {};
 
 // 生成一轮调研问题：返回 { questions: [...] }；失败返回 null（调用方降级为跳过调研）
-R.genQuestions = async function(userText, prevAnswers, round, signal){
+R.genQuestions = async function(userText, prevAnswers, round, signal, trace){
   var prevTxt = '';
   if (prevAnswers && prevAnswers.length){
     prevTxt = '\n\n【用户上一轮的回答】\n' + prevAnswers.map(function(a){
@@ -19,7 +19,7 @@ R.genQuestions = async function(userText, prevAnswers, round, signal){
   var sys = '你是需求调研助手。用户即将开启一个多智能体流水线任务。请根据用户的任务描述' + (prevTxt ? '与上一轮回答' : '') + '，生成 ' + (round === 2 ? 2 : 3) + ' 个澄清问题，帮助准确理解用户的真实意图。问题聚焦：目标与使用场景、期望输出形式、约束与限制、成功/验收标准。要求：问题具体、开放（避免只能回答是/否的封闭问题），每个问题不超过 40 字。只输出 JSON 对象：{"questions":["问题1","问题2"]}，不要输出其他内容。';
   var usr = '用户任务描述：\n' + C.truncText(userText, 1500) + prevTxt;
   try {
-    var res = await App.api.superStageCall([{ role:'system', content: sys }, { role:'user', content: usr }], { model: 'deepseek-flash', json: true, stageId: 'research', signal: signal, timeoutMs: 30000, applyMaxTokens: false });
+    var res = await App.api.superStageCall([{ role:'system', content: sys }, { role:'user', content: usr }], { model: 'deepseek-flash', json: true, stageId: 'research', signal: signal, timeoutMs: 30000, applyMaxTokens: false, trace: trace });
     var o = JSON.parse(String(res.content || '').replace(/^```(json)?\s*/,'').replace(/```\s*$/,'').trim());
     var qs = (o && Array.isArray(o.questions)) ? o.questions.map(function(q){ return String(q).trim(); }).filter(function(q){ return q.length > 0; }).slice(0, round === 2 ? 2 : 3) : [];
     if (qs.length) return { questions: qs };

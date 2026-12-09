@@ -19,16 +19,27 @@ F.findMessageById = function(id){
   for (var i=0;i<c.messages.length;i++) if (c.messages[i].id === id) return c.messages[i];
   return null;
 };
-// 输出文件：最终产物的 Markdown
+// 输出文件：最终成果的报告体 Markdown（结论前置：摘要 → 正文 → 说明 → 来源）
 F.buildSuperOutputMd = function(m){
+  var sp = m.super || {};
   var lines = [];
-  lines.push('# ' + ((m.super && m.super.planTitle) || '超级思考结果'));
+  lines.push('# ' + (sp.planTitle || '超级思考结果'));
   lines.push('');
-  lines.push('> 由 DeepSeek 本地助手 · 超级思考（' + (m.super && m.super.effort === 'max' ? 'max' : 'high') + ' 档）生成 · ' + C.nowDateStr() + ' · 总耗时 ' + C.fmtMs(m.super && m.super.totalMs));
+  lines.push('> 由 DeepSeek 本地助手 · 超级思考（' + (sp.effort === 'max' ? 'max' : 'high') + ' 档）生成 · ' + C.nowDateStr() + ' · 总耗时 ' + C.fmtMs(sp.totalMs));
   lines.push('');
-  lines.push('## 输出内容');
+  lines.push('## 摘要');
+  lines.push('');
+  if (sp.taskText) lines.push('- 任务：' + sp.taskText.replace(/\n/g, ' '));
+  var firstPara = String(m.content || '').split('\n').filter(function(l){ return l.trim() && !/^#{1,6}\s/.test(l.trim()); }).slice(0, 2).join(' ');
+  if (firstPara) lines.push('- 内容概览：' + C.truncText(firstPara, 300));
+  lines.push('');
+  lines.push('## 成果正文');
   lines.push('');
   if (m.content) lines.push(m.content);
+  lines.push('');
+  lines.push('## 使用说明与注意事项');
+  lines.push('');
+  lines.push('本文件由 AI 流水线自动生成；如包含代码或配置，运行前请自行验证。');
   if (m.sources && m.sources.length){
     lines.push('');
     lines.push('## 参考来源');
@@ -48,8 +59,18 @@ F.buildSuperProcessMd = function(m){
   lines.push('- 模式：' + (sp.effort === 'max' ? 'max 档（阈值 80，重做上限 3 次）' : 'high 档（阈值 70，重做上限 2 次）'));
   if (sp.startedAt) lines.push('- 开始时间：' + new Date(sp.startedAt).toLocaleString());
   lines.push('- 总耗时：' + C.fmtMs(sp.totalMs || (sp.startedAt ? Date.now() - sp.startedAt : 0)));
-  if (m.usage) lines.push('- Tokens：输入 ' + (m.usage.prompt_tokens || 0) + ' · 输出 ' + (m.usage.completion_tokens || 0));
+  if (m.usage) lines.push('- Tokens：输入 ' + (m.usage.prompt_tokens || 0) + ' · 输出 ' + (m.usage.completion_tokens || 0) + (typeof m.usage.prompt_cache_hit_tokens === 'number' && m.usage.prompt_cache_hit_tokens > 0 ? ' · 缓存命中 ' + m.usage.prompt_cache_hit_tokens : ''));
   lines.push('');
+  var rs = sp.research;
+  var rAnswers = (rs && Array.isArray(rs.answers)) ? rs.answers : [];
+  if (rAnswers.length){
+    lines.push('## 启动前用户调研');
+    lines.push('');
+    for (var ra = 0; ra < rAnswers.length; ra++){
+      lines.push((ra+1) + '. 问：' + rAnswers[ra].q + '\n   答：' + (rAnswers[ra].a || '（未回答）'));
+    }
+    lines.push('');
+  }
   lines.push('## 流水线总览');
   lines.push('');
   lines.push('| 阶段 | 模型 | 状态 | 尝试 | 耗时 |');
@@ -220,5 +241,101 @@ F.downloadSuperPartial = function(id){
   var b = F.superFileBase(m);
   App.data.downloadFile('已完成部分_' + b.title + '_' + b.stamp + '.md', '\ufeff' + F.buildSuperPartialMd(m), 'text/markdown;charset=utf-8');
   App.ui.toast('已下载已完成部分（Markdown）');
+};
+/* ---------- 调度过程记录（新增第三个文件） ---------- */
+F.buildSuperTraceMd = function(m){
+  var sp = m.super || {};
+  var sts = sp.stages || [];
+  var trace = Array.isArray(sp.trace) ? sp.trace : [];
+  var events = Array.isArray(sp.traceEvents) ? sp.traceEvents : [];
+  var lines = [];
+  lines.push('# 超级思考调度记录');
+  lines.push('');
+  lines.push('- 任务：' + (sp.taskText || '（未记录）').replace(/\n/g, ' '));
+  lines.push('- 档位：' + (sp.effort === 'max' ? 'max' : 'high'));
+  if (sp.startedAt) lines.push('- 开始时间：' + new Date(sp.startedAt).toLocaleString());
+  lines.push('- 总耗时：' + C.fmtMs(sp.totalMs || 0));
+  lines.push('');
+  lines.push('## 调度概览');
+  lines.push('');
+  lines.push('| 环节 | 模型 | 状态 | 尝试 | 耗时 |');
+  lines.push('|---|---|---|---|---|');
+  for (var i=0;i<sts.length;i++){
+    var st = sts[i];
+    var statusTxt = st.status === 'done' ? '完成' : (st.status === 'error' ? '出错' : ((st.status === 'running' || st.status === 'retry') ? '中断' : '未执行'));
+    lines.push('| ' + st.name + ' | ' + (st.model === 'deepseek-v4-pro' ? 'pro' : 'flash') + ' | ' + statusTxt + ' | ' + (st.tries || 1) + ' | ' + (st.ms != null ? C.fmtMs(st.ms) : '—') + ' |');
+  }
+  lines.push('');
+  if (!trace.length){
+    lines.push('## 调用明细');
+    lines.push('');
+    lines.push('（本次运行的调用明细未采集：请在新任务中查看）');
+    return lines.join('\n');
+  }
+  lines.push('## 调用明细（每次 API 请求一条）');
+  lines.push('');
+  lines.push('| # | 时刻 | 环节 | 模型 | 思考 | 输入tokens | 思考tokens | 输出tokens | 缓存命中 | 耗时 | 结果 |');
+  lines.push('|---|---|---|---|---|---|---|---|---|---|---|');
+  for (var j=0;j<trace.length;j++){
+    var tr = trace[j];
+    var u = tr.usage || {};
+    var tt = tr.t ? new Date(tr.t).toLocaleTimeString() : '—';
+    lines.push('| ' + (j+1) + ' | ' + tt + ' | `' + (tr.stage || '') + '` | ' + (tr.model === 'deepseek-v4-pro' ? 'pro' : 'flash') + ' | ' + (tr.effort || '') + ' | ' + (u.prompt_tokens || 0) + ' | ' + ((u.completion_tokens_details && u.completion_tokens_details.reasoning_tokens) || 0) + ' | ' + (u.completion_tokens || 0) + ' | ' + (u.prompt_cache_hit_tokens || 0) + ' | ' + C.fmtMs(tr.ms) + ' | ' + (tr.ok ? '成功' : '失败') + (tr.note ? '（' + tr.note + '）' : '') + ' |');
+  }
+  lines.push('');
+  lines.push('## 事件时间线');
+  lines.push('');
+  if (!events.length) lines.push('（无事件记录）');
+  for (var k=0;k<events.length;k++){
+    var ev = events[k];
+    var evT = ev.t ? new Date(ev.t).toLocaleTimeString() : '';
+    lines.push('- ' + (evT ? '[' + evT + '] ' : '') + (ev.text || ''));
+  }
+  lines.push('');
+  lines.push('## 资源统计');
+  lines.push('');
+  var byStage = {};
+  var totP = 0, totR = 0, totC = 0, totHit = 0, failCount = 0;
+  for (var s2=0;s2<trace.length;s2++){
+    var t2 = trace[s2];
+    var u2 = t2.usage || {};
+    var key = t2.stage || 'unknown';
+    byStage[key] = byStage[key] || { calls: 0, prompt: 0, reasoning: 0, completion: 0, hit: 0 };
+    byStage[key].calls++;
+    byStage[key].prompt += u2.prompt_tokens || 0;
+    byStage[key].reasoning += (u2.completion_tokens_details && u2.completion_tokens_details.reasoning_tokens) || 0;
+    byStage[key].completion += u2.completion_tokens || 0;
+    byStage[key].hit += u2.prompt_cache_hit_tokens || 0;
+    totP += u2.prompt_tokens || 0;
+    totR += (u2.completion_tokens_details && u2.completion_tokens_details.reasoning_tokens) || 0;
+    totC += u2.completion_tokens || 0;
+    totHit += u2.prompt_cache_hit_tokens || 0;
+    if (!t2.ok) failCount++;
+  }
+  lines.push('- 总输入 ' + totP + ' tokens（缓存命中 ' + totHit + '）· 总思考 ' + totR + ' · 总输出 ' + totC);
+  lines.push('- API 调用 ' + trace.length + ' 次 · 失败 ' + failCount + ' 次');
+  lines.push('');
+  lines.push('| 环节 | 调用次数 | 输入 | 思考 | 输出 | 缓存命中 |');
+  lines.push('|---|---|---|---|---|---|');
+  for (var key2 in byStage){
+    var b = byStage[key2];
+    lines.push('| `' + key2 + '` | ' + b.calls + ' | ' + b.prompt + ' | ' + b.reasoning + ' | ' + b.completion + ' | ' + b.hit + ' |');
+  }
+  lines.push('');
+  lines.push('## 异常与降级日志');
+  lines.push('');
+  var anomalies = trace.filter(function(t3){ return !t3.ok || t3.note; });
+  if (!anomalies.length) lines.push('（无异常事件）');
+  for (var a=0;a<anomalies.length;a++){
+    lines.push('- `' + anomalies[a].stage + '`：' + (anomalies[a].note || '失败'));
+  }
+  return lines.join('\n');
+};
+F.downloadSuperTrace = function(id){
+  var m = F.findMessageById(id);
+  if (!m){ App.ui.toast('消息不存在'); return; }
+  var b = F.superFileBase(m);
+  App.data.downloadFile('调度记录_' + b.title + '_' + b.stamp + '.md', '\ufeff' + F.buildSuperTraceMd(m), 'text/markdown;charset=utf-8');
+  App.ui.toast('已下载调度记录（Markdown）');
 };
 })();

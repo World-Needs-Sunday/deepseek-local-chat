@@ -310,9 +310,15 @@ P.readStream = async function(resp, cfg, onDelta){
 };
 P.superStageCall = async function(messages, cfg){
   var stageId = cfg.stageId || 'generic';
+  var callStart = Date.now();
+  function tracePush(ok, note, u){
+    if (!cfg.trace || !cfg.trace.push) return;
+    cfg.trace.push({ t: callStart, stage: stageId, model: cfg.model, effort: cfg.effort || state.settings.effort, usage: u || null, ms: Date.now() - callStart, ok: ok, note: note || '' });
+  }
   if (P.circuitOpen(stageId)){
     var cErr = new Error('【已熔断】该环节近期连续失败，已暂停调用约 60 秒');
     cErr.circuit = true;
+    tracePush(false, '熔断拒绝');
     throw cErr;
   }
   var body = {
@@ -376,7 +382,9 @@ P.superStageCall = async function(messages, cfg){
     }
     if (status === 401 || status === 402 || status === 403 || status === 400 || status === 404 || status === 422){
       P.circuitFail(stageId);
-      throw new Error(P.apiErrorMessage(status, errJson));
+      var _msg1 = P.apiErrorMessage(status, errJson);
+      tracePush(false, _msg1);
+      throw new Error(_msg1);
     }
     if (P.isRetryableStatus(status)){
       lastErr = new Error(P.apiErrorMessage(status, errJson));
@@ -389,11 +397,15 @@ P.superStageCall = async function(messages, cfg){
       continue;
     }
     P.circuitFail(stageId);
-    throw new Error(P.apiErrorMessage(status, errJson));
+    var _msg2 = P.apiErrorMessage(status, errJson);
+    tracePush(false, _msg2);
+    throw new Error(_msg2);
   }
   if (!data){
     P.circuitFail(stageId);
-    throw lastErr || new Error('请求失败');
+    var _mErr = lastErr || new Error('请求失败');
+    tracePush(false, _mErr.message);
+    throw _mErr;
   }
   var content = (data && data.content) || '';
   var annotations = data.annotations, serverCalls = data.server_tool_calls, usage = data.usage;
@@ -424,6 +436,7 @@ P.superStageCall = async function(messages, cfg){
           var fc = fst.content || '';
           if (fst.reason === 'ok' && !P.firstJsonError(fc)){
             P.circuitOk(stageId);
+            tracePush(true, 'JSON 自纠正', fst.usage);
             return { content: fc, annotations: fst.annotations, server_tool_calls: fst.server_tool_calls, usage: fst.usage, repaired: true };
           }
         } catch(e){ if (P.isUserAbort(e)) throw e; }
@@ -432,6 +445,7 @@ P.superStageCall = async function(messages, cfg){
     }
   }
   P.circuitOk(stageId);
+  tracePush(true, data.loopCut ? '循环截断（保留已生成内容）' : '', usage);
   return { content: content, annotations: annotations, server_tool_calls: serverCalls, usage: usage, repaired: false, loopCut: !!data.loopCut };
 };
 /* ---------- 流式接收（聊天输出，含循环/停滞检测） ----------
