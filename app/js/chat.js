@@ -110,11 +110,24 @@ H.sendMessage = async function(){
         throw new Error(App.api.apiErrorMessage(resp.status, errJson));
       }
       var streamReason = await App.api.consumeStream(resp, asst);
-      asst.status = 'done';
-      asst.sources = App.api.deriveSources(asst);
-      if (streamReason === 'loop' || streamReason === 'stall'){
+      if (App.api.shouldContinue(asst, streamReason)){
+        // 思考被截断（API 上限或循环/停滞）：换 Flash 关思考，基于已有思考直接输出结果
+        asst._continued = true;
+        try {
+          App.ui.toast('思考达到上限，已自动换用 Flash 直接生成结果');
+          var cont = await App.api.continueTruncated(apiMessages, asst.reasoning, ctrl.signal, null);
+          var contText = String(cont.content || '').trim();
+          asst.content = contText ? (contText + '\n\n> （思考达到上限，已由 Flash 基于思考直接生成结果）') : '> （思考达到上限，续写失败，请调高上限后重试）';
+          asst.usage = cont.usage;
+        } catch(e){
+          if (e && e.name === 'AbortError') throw e;   // 用户在续写中点了停止
+          asst.content = '> （思考达到上限，续写失败，请调高上限后重试）';
+        }
+      } else if (streamReason === 'loop' || streamReason === 'stall'){
         asst.content += '\n\n> （检测到' + (streamReason === 'loop' ? '无意义重复输出' : '响应停滞') + '，已保留已生成内容并提前停止）';
       }
+      asst.status = 'done';
+      asst.sources = App.api.deriveSources(asst);
     } catch(e){
       H.handleSendError(e, conv, asst);
     }

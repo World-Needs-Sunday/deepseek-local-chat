@@ -101,7 +101,7 @@ U.superMessageHTML = function(m, name){
     var fh = '<div class="msg assistant" data-id="' + m.id + '">'
       + '<div class="msg-avatar"><svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 2l6 3.5v5L8 14 2 10.5v-5L8 2z" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/></svg></div>'
       + '<div class="msg-body">'
-      + '<div class="msg-name">' + name + '<span class="m-model">' + C.escapeHtml(m.model || '超级思考') + '</span></div>';
+      + '<div class="msg-name">' + name + '<span class="m-model">' + C.escapeHtml((m.model || '超级思考') + (m._continued ? ' → Flash 续写' : '')) + '</span></div>';
     if (m.status === 'error' && !m.content){
       fh += '<div class="msg-error"><b>出错了</b>' + C.escapeHtml(m.error || '未知错误') + '</div>';
     } else if (m.content){
@@ -116,7 +116,7 @@ U.superMessageHTML = function(m, name){
   var h = '<div class="msg assistant' + (m.super && m.super.stopSummary ? ' has-stop' : '') + '" data-id="' + m.id + '">'
     + '<div class="msg-avatar"><svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 2l6 3.5v5L8 14 2 10.5v-5L8 2z" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/></svg></div>'
     + '<div class="msg-body">'
-    + '<div class="msg-name">' + name + '<span class="m-model">' + C.escapeHtml(m.model || '超级思考') + '</span></div>'
+    + '<div class="msg-name">' + name + '<span class="m-model">' + C.escapeHtml((m.model || '超级思考') + (m._continued ? ' → Flash 续写' : '')) + '</span></div>'
     + '<div class="super-box">'
     + '<div class="super-head">' + U.superHeadHTML(m) + '</div>'
     + '<div class="super-steps">' + U.superChipsHTML(m) + '</div>'

@@ -145,7 +145,7 @@ U.messageHTML = function(m){
       reasoningHTML = '<div class="reasoning'+(thinking?' open':'')+'">'
         + '<button class="reasoning-head" type="button">'
         + '<svg class="r-ico'+(thinking?'':' done')+'" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5" stroke-dasharray="9.5 9.5"/></svg>'
-        + '<span class="r-title">'+(thinking ? '正在思考……' : '思考过程')+'</span>'
+        + '<span class="r-title">'+(thinking ? '正在思考……' : (m._continued ? '思考过程（部分，因达到上限被截断）' : '思考过程'))+'</span>'
         + '<span class="r-more"><svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M3 6l5 5 5-5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>'
         + '</button>'
         + '<div class="reasoning-body">'+C.escapeHtml(m.reasoning||'')+'</div>'
@@ -190,7 +190,7 @@ U.messageHTML = function(m){
     h += '<div class="msg assistant" data-id="'+m.id+'">'
       + '<div class="msg-avatar"><svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 2l6 3.5v5L8 14 2 10.5v-5L8 2z" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/></svg></div>'
       + '<div class="msg-body">'
-      + '<div class="msg-name">'+name+'<span class="m-model">'+C.escapeHtml(consts.MODEL_LABEL[m.model]||m.model||'')+'</span></div>'
+      + '<div class="msg-name">'+name+'<span class="m-model">'+C.escapeHtml((consts.MODEL_LABEL[m.model]||m.model||'') + (m._continued ? ' → Flash 续写' : ''))+'</span></div>'
       + reasoningHTML
       + searchHTML
       + contentHTML

@@ -233,6 +233,43 @@ P.LoopGuard = function(opts){
 P.stallMsFor = function(stageId){
   return (stageId === 'draft' || stageId === 'integrate' || stageId === 'output') ? consts.STALL_MS_LONG : consts.STALL_MS_SHORT;
 };
+/* ---------- 思考截断续写 ---------- */
+// 判定是否需要续写：回答缺失/不完整 + 有思考 + 截断来源明确（API 上限或客户端循环/停滞）
+P.shouldContinue = function(asst, streamReason){
+  if (!asst || asst._continued) return false;
+  var content = String(asst.content || '').trim();
+  var reasoning = String(asst.reasoning || '').trim();
+  if (content.length >= 50) return false;          // 回答基本完整，不续写
+  if (!reasoning) return false;                     // 没有思考可续
+  var maxTok = parseInt(state.settings.maxTokens, 10);
+  var hitCap = !!(maxTok > 0 && asst.usage && typeof asst.usage.completion_tokens === 'number' && asst.usage.completion_tokens >= maxTok);
+  var clientCut = (streamReason === 'loop' || streamReason === 'stall');
+  return hitCap || clientCut;
+};
+// 续写：换最便宜的 flash 并关闭思考，回传已生成的思考，直接输出最终结果（不设 max_tokens 保证完整）
+P.continueTruncated = async function(messages, reasoning, signal, trace){
+  var t0 = Date.now();
+  var reas = String(reasoning || '');
+  if (reas.length > 30000) reas = reas.slice(-30000);   // 思考过长取尾部（开头已在思考折叠中保留）
+  var msgs = messages.slice();
+  msgs.push({ role: 'assistant', content: '', reasoning_content: reas });
+  msgs.push({ role: 'user', content: '（续写）你的思考因长度限制被截断，请基于以上思考直接给出最终结果，不要重新思考，直接输出答案正文。' });
+  var body = { model: 'deepseek-flash', messages: msgs, stream: true, thinking: { type: 'disabled' } };
+  var resp = await fetch(consts.API_BASE + '/chat/completions', {
+    method:'POST',
+    headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer ' + state.settings.apiKey },
+    body: JSON.stringify(body),
+    signal: P.combineSignal(signal, consts.HARD_TIMEOUT_MS)
+  });
+  if (!resp.ok){
+    var ej = null;
+    try { ej = await resp.json(); } catch(e){}
+    throw new Error('续写请求失败：' + P.apiErrorMessage(resp.status, ej));
+  }
+  var out = await P.readStream(resp, { signal: signal, stallMs: consts.STALL_MS_LONG });
+  if (trace) trace.push({ t: t0, stage: 'continue', model: 'deepseek-flash', effort: 'off', usage: out.usage, ms: Date.now() - t0, ok: out.reason === 'ok', note: out.reason === 'ok' ? '' : '续写截断' });
+  return out;
+};
 /* ---------- 流式响应读取（循环检测 + 停滞检测 + 兜底超时在 fetch 层） ----------
  * 返回 { content, reasoning, annotations, server_tool_calls, usage, reason }
  * reason：'ok'（正常读完）| 'loop'（无意义循环，已保留已生成内容）| 'stall'（停滞）

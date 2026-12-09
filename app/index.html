@@ -116,7 +116,7 @@
     <div class="modal-sec">
       <label>单次思考最多消耗 token（0 = 不限）</label>
       <input id="max-tokens-input" type="number" min="0" step="1000" placeholder="0">
-      <div class="hint">限制每次请求的最大输出 token 数（含思考 token），超出即截断。设置过低可能截断重要输出，请按需选择。</div>
+      <div class="hint">限制每次请求的最大输出 token 数（含思考 token），超出即截断。达到上限时若思考还没结束，会自动换用 Flash 基于已有思考直接生成结果；数值过小（如低于 2000）可能截断重要内容。</div>
     </div>
     <div class="modal-sec">
       <label>上下文管理（普通模式多轮对话）</label>
