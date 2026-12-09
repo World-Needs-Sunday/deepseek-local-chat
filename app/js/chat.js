@@ -86,7 +86,10 @@ H.sendMessage = async function(){
     // 上下文管理：billion-context 式区块压缩（窗口=保护区；窗口外增量达门槛自动折叠为区块摘要注入）
     var digestText = null;
     if (state.settings.ctxAutoCompress !== false){
+      asst._compressing = true;
+      App.ui.updateLiveMsg(asst);   // 状态行显示"正在压缩早期对话…"，避免误以为卡死
       await App.ctx.prepare(conv, ctrl.signal);
+      asst._compressing = false;
       digestText = App.ctx.memoryText(conv);
     }
     var winMsgs = App.ctx.splitByWindow(conv.messages, App.ctx.windowSize()).inWindow;

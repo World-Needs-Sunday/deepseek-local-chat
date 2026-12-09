@@ -48,6 +48,8 @@ C.consts = {
   CTX_T2_MAX: 10,          // tier-2 块数上限：超出折叠为 tier-3
   CTX_FOLD_BATCH: 10,      // 每次折叠的块数
   CTX_SAFE_TOKENS: 24000,  // 注入上下文安全线（工具箱用量条分母，估算值）
+  CTX_COMPRESS_TIMEOUT_MS: 25000,    // 压缩调用绝对超时（不重试，防发送前长时间阻塞）
+  CTX_COMPRESS_COOLDOWN_MS: 90000,   // 压缩失败后的自动重试冷却期（手动压缩不受限）
   STALL_MS_SHORT: 60000,   // 轻环节（检索/评分/核验）停滞阈值
   STALL_MS_LONG: 90000,    // 长生成环节（制作/整合/排版）停滞阈值
   HARD_TIMEOUT_MS: 15 * 60 * 1000,   // 兜底总超时（15 分钟，正常思考不受限）

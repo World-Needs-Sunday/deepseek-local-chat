@@ -154,9 +154,8 @@ U.messageHTML = function(m){
     var searchHTML = '';
     if (m.status === 'streaming'){
       var last = m.searchEvents[m.searchEvents.length-1];
-      if (last){
-        searchHTML = '<div class="search-status"><span class="spin"></span><span>'+C.escapeHtml(App.api.searchStatusText(last))+'</span></div>';
-      }
+      // streaming 期间始终输出状态行容器（压缩中/搜索中/生成中），由 updateLiveMsg 实时更新
+      searchHTML = '<div class="search-status">' + (last ? '<span class="spin"></span><span>'+C.escapeHtml(App.api.searchStatusText(last))+'</span>' : '') + '</div>';
     }
     var contentHTML;
     if (m.content){
@@ -266,7 +265,7 @@ U.updateLiveMsg = function(m){
   if (el.statusEl && m.status === 'streaming'){
     el.statusEl.style.display = '';
     var last = m.searchEvents[m.searchEvents.length-1];
-    var stTxt = (last && !m.content) ? App.api.searchStatusText(last) : '正在生成回答……';
+    var stTxt = m._compressing ? '正在压缩早期对话…' : ((last && !m.content) ? App.api.searchStatusText(last) : '正在生成回答……');
     if (el._statusText !== stTxt){
       el._statusText = stTxt;
       el.statusEl.innerHTML = '<span class="spin"></span><span>'+C.escapeHtml(stTxt)+'</span>';

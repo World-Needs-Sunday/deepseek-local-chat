@@ -42,9 +42,25 @@ S.loadConvs = function(){
   } catch(e){}
   return [];
 };
-S.saveConvs = function(){
+/* 会话持久化节流：首次立即写入（不丢数据），400ms 内的后续调用合并为一次尾写，
+ * 避免压缩/流水线检查点连续全量序列化大对象造成主线程卡顿 */
+var _convT = null;
+S._flushConvs = function(){
   if (!C.safeSet(consts.LS.convs, JSON.stringify(C.state.convs))) App.ui.toast('本地存储空间不足！请删除部分对话或图片');
 };
+S.saveConvs = function(){
+  if (_convT) return;
+  S._flushConvs();
+  _convT = setTimeout(function(){
+    _convT = null;
+    S._flushConvs();
+  }, 400);
+};
+if (typeof window !== 'undefined' && window.addEventListener){
+  window.addEventListener('beforeunload', function(){
+    if (_convT){ clearTimeout(_convT); _convT = null; S._flushConvs(); }
+  });
+}
 S.getConv = function(id){ var cs = C.state.convs; for (var i=0;i<cs.length;i++) if (cs[i].id===id) return cs[i]; return null; };
 S.currentConv = function(){
   var st = C.state;

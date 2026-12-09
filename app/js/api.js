@@ -370,8 +370,9 @@ P.superStageCall = async function(messages, cfg){
   var hardMs = consts.HARD_TIMEOUT_MS;   // 兜底 15 分钟：正常思考不受固定超时限制
   var data = null, resp = null, lastErr = null;
 
-  // HTTP 层：最多 2 次尝试（首次 + 1 次重试），仅对可重试错误重试
-  for (var attempt = 0; attempt < 2; attempt++){
+  // HTTP 层：最多 maxAttempts 次尝试（默认 2：首次 + 1 次重试），仅对可重试错误重试
+  var maxAttempts = (typeof cfg.maxAttempts === 'number') ? cfg.maxAttempts : 2;
+  for (var attempt = 0; attempt < maxAttempts; attempt++){
     if (attempt > 0){
       if (P.isUserAbort(cfg.signal)) throw new DOMException('aborted', 'AbortError');
       await C.sleep(C.backoffDelay(attempt - 1));

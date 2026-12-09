@@ -123,8 +123,9 @@ X.candidates = function(conv){
     }
   }
   if (cur) segs.push(cur);
-  // 每段附轮号范围（user 消息序数）
-  segs.forEach(function(s){ s.rounds = X._msgsRounds(conv, s.msgs); });
+  // 每段附轮号范围（一次扫描建映射，O(n)）
+  var rmap = X._roundMap(conv);
+  segs.forEach(function(s){ s.rounds = X._roundsOf(rmap, s.msgs.map(function(x){ return x.id; })); });
   return segs;
 };
 // 消息序号 → user 轮号（从 1 起；非 user 消息返回 -1）
@@ -136,30 +137,29 @@ X.roundNo = function(conv, id){
   }
   return -1;
 };
-// 一组消息覆盖的轮号范围（无 user 消息返回 null）
-X._msgsRounds = function(conv, msgs){
-  var nos = [];
-  msgs.forEach(function(m){
-    var n = X.roundNo(conv, m.id);
-    if (n > 0) nos.push(n);
-  });
-  if (!nos.length) return null;
-  nos.sort(function(a,b){ return a-b; });
-  return { from: nos[0], to: nos[nos.length - 1] };
+// 一次扫描构建 id → 轮号映射（O(n)），避免批量轮号计算时每查一次都全量扫描（O(n²) 卡顿来源之一）
+X._roundMap = function(conv){
+  var map = {}, no = 0;
+  for (var i = 0; i < conv.messages.length; i++){
+    if (conv.messages[i].role === 'user') no++;
+    map[conv.messages[i].id] = no;
+  }
+  return map;
+};
+// 用轮号映射计算一组消息覆盖的轮号范围
+X._roundsOf = function(map, ids){
+  var min = Infinity, max = -Infinity;
+  for (var i = 0; i < ids.length; i++){
+    var r = map[ids[i]];
+    if (!r) continue;
+    if (r < min) min = r;
+    if (r > max) max = r;
+  }
+  return min === Infinity ? null : { from: min, to: max };
 };
 // 块覆盖的轮号范围（tier≥2 用血统 effectiveMessageIds 推导）
 X.blockRounds = function(conv, b){
-  var ids = (b.effectiveMessageIds || []).slice();
-  var nos = [];
-  for (var i = 0; i < conv.messages.length; i++){
-    if (conv.messages[i].role === 'user' && ids.indexOf(conv.messages[i].id) >= 0){
-      var n = X.roundNo(conv, conv.messages[i].id);
-      if (n > 0) nos.push(n);
-    }
-  }
-  if (!nos.length) return null;
-  nos.sort(function(a,b){ return a-b; });
-  return { from: nos[0], to: nos[nos.length - 1] };
+  return X._roundsOf(X._roundMap(conv), b.effectiveMessageIds || []);
 };
 
 /* ---------- 压缩执行（compress：折叠候选段 → 摘要块） ---------- */
@@ -183,6 +183,8 @@ X.parseBlocks = function(text){
   return null;
 };
 // 压缩指定候选段（手动/自动共用）；成功 append 块并检查三层折叠；失败保留旧块
+// 压缩调用不重试、绝对超时（防发送前长时间阻塞）；失败进入冷却期（自动压缩暂停，手动不受限）
+X._cooldownUntil = {};
 X.compressRanges = async function(conv, ranges, signal){
   if (!ranges || !ranges.length || X._busy) return false;
   X._busy = true;
@@ -202,9 +204,9 @@ X.compressRanges = async function(conv, ranges, signal){
     var res = await App.api.superStageCall([
       { role:'system', content: X.compressPrompt() },
       { role:'user', content: C.truncText(input, 40000) }
-    ], { model:'deepseek-flash', noThinking:true, json:true, stageId:'acp', signal:signal, stallMs:consts.STALL_MS_SHORT, applyMaxTokens:false });
+    ], { model:'deepseek-flash', noThinking:true, json:true, stageId:'acp', signal:App.api.combineSignal(signal, consts.CTX_COMPRESS_TIMEOUT_MS), stallMs:consts.STALL_MS_SHORT, applyMaxTokens:false, maxAttempts:1 });
     var out = X.parseBlocks(res.content);
-    if (!out || !out.length) return false;
+    if (!out || !out.length) throw new Error('压缩输出解析失败');
     var n = Math.min(out.length, ranges.length);
     for (var i = 0; i < n; i++){
       X._newBlock(mem, {
@@ -214,9 +216,11 @@ X.compressRanges = async function(conv, ranges, signal){
     }
     mem.updatedAt = Date.now();
     App.storage.saveConvs();
+    delete X._cooldownUntil[conv.id];
     await X.mergeBlocks(conv, signal);   // 三层折叠（在 _busy 保护下串行执行）
     return true;
   } catch(e){
+    if (X._busy) X._cooldownUntil[conv.id] = Date.now() + consts.CTX_COMPRESS_COOLDOWN_MS;   // 失败冷却：避免每轮发送前重试风暴
     return false;
   } finally {
     X._busy = false;
@@ -246,7 +250,7 @@ X._foldTier = async function(conv, sources, signal){
     var res = await App.api.superStageCall([
       { role:'system', content: '你是对话历史分层压缩助手。把多个区块摘要折叠为一条更高层的合并摘要，输出 JSON：{"topic":"概括主题（≤20字，可空字符串）","summary":"合并摘要"}。要求：合并后必须保留时间、名称、数字、决定、用户偏好、代码关键行等关键信息；信息去重；只输出 JSON。' },
       { role:'user', content: C.truncText(input, 40000) }
-    ], { model:'deepseek-flash', noThinking:true, json:true, stageId:'acp', signal:signal, stallMs:consts.STALL_MS_SHORT, applyMaxTokens:false });
+    ], { model:'deepseek-flash', noThinking:true, json:true, stageId:'acp', signal:App.api.combineSignal(signal, consts.CTX_COMPRESS_TIMEOUT_MS), stallMs:consts.STALL_MS_SHORT, applyMaxTokens:false, maxAttempts:1 });
     var t = String(res.content || '').replace(/^```(json)?\s*/,'').replace(/```\s*$/,'').trim();
     var o = JSON.parse(t);
     var summary = String((o && o.summary) || '');
@@ -283,6 +287,8 @@ X._effOf = function(blocks){
 /* ---------- 每轮管线（发送前入口：growth-gate → 自动压缩） ---------- */
 X.prepare = async function(conv, signal){
   if (C.state.settings.ctxAutoCompress === false) return false;
+  // 失败冷却期内不再自动尝试（避免每轮发送前都卡一次压缩重试）
+  if (X._cooldownUntil[conv.id] && Date.now() < X._cooldownUntil[conv.id]) return false;
   var segs = X.candidates(conv);
   if (!segs.length) return false;
   var total = 0;
