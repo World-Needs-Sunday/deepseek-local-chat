@@ -589,17 +589,16 @@ S.runSuperPipeline = async function(conv, userMsg, asst, ctrl, opts){
     var outReason = await App.api.consumeStream(resp9, asst);
     asst.super.trace.push({ t: outT0, stage: 'output', model: iBody.model, effort: effort, usage: asst.usage, ms: Date.now() - outT0, ok: true, note: (outReason === 'loop' || outReason === 'stall') ? (outReason === 'loop' ? '循环截断' : '停滞截断') : '' });
     if (App.api.shouldContinue(asst, outReason)){
-      // 最终回答的思考被截断：换 Flash 关思考，基于已有思考直接输出结果
+      // 最终回答的思考或正文被截断：保留断点，换 Flash 关思考续写一次
       asst._continued = true;
       try {
-        App.ui.toast('思考达到上限，已自动换用 Flash 直接生成结果');
-        var cont = await App.api.continueTruncated(iMsgs, asst.reasoning, ctrl.signal, asst.super.trace);
-        var contText = String(cont.content || '').trim();
-        asst.content = contText || '> （续写失败，请调高上限后重试）';
+        App.ui.toast('检测到输出截断，已自动换用 Flash 续写');
+        var cont = await App.api.continueTruncated(iMsgs, asst, ctrl.signal, asst.super.trace);
+        App.api.applyContinuation(asst, cont);
         addUsage(cont.usage);
       } catch(e){
         if (App.api.isUserAbort(e)) throw e;
-        asst.content = '> （续写失败，请调高上限后重试）';
+        App.api.applyContinuation(asst, null);
       }
     } else if (outReason === 'loop' || outReason === 'stall'){
       asst.content += '\n\n> （检测到' + (outReason === 'loop' ? '无意义重复输出' : '响应停滞') + '，已保留已生成内容并提前停止）';

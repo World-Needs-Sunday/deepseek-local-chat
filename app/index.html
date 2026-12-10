@@ -59,7 +59,7 @@
         </div>
       </div>
       <div id="top-controls">
-        <button class="icon-btn" id="btn-tools" title="工具箱：上下文压缩（查看区块/搜索/解压原文/手动压缩），后续工具也会放在这里">
+        <button class="icon-btn" id="btn-tools" title="工具箱：上下文压缩（查看区块/搜索/查看原文/手动压缩/同层块折叠），后续工具也会放在这里">
           <svg width="17" height="17" viewBox="0 0 16 16" fill="none"><rect x="1.5" y="1.5" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.3"/><rect x="9" y="1.5" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.3"/><rect x="1.5" y="9" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.3"/><rect x="9" y="9" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.3"/></svg>
           <span class="tools-badge" style="display:none"></span>
         </button>
@@ -120,7 +120,7 @@
     <div class="modal-sec">
       <label>单次思考最多消耗 token（0 = 不限）</label>
       <input id="max-tokens-input" type="number" min="0" step="1000" placeholder="0">
-      <div class="hint">限制每次请求的最大输出 token 数（含思考 token），超出即截断。达到上限时若思考还没结束，会自动换用 Flash 基于已有思考直接生成结果；数值过小（如低于 2000）可能截断重要内容。</div>
+      <div class="hint">限制每次请求的最大输出 token 数（含思考 token），超出即截断。检测到思考或正文截断时，会自动换用 Flash 续写一次并保留已有内容；数值过小（如低于 2000）可能截断重要内容。</div>
     </div>
     <div class="modal-sec">
       <label>上下文管理（普通模式多轮对话）</label>

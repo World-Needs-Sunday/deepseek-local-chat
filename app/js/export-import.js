@@ -194,13 +194,21 @@ D.importConvsFromJSON = function(text){
       if (!nm.content && !(nm.images && nm.images.length) && !(nm.files && nm.files.length) && !nm.reasoning) continue;
       msgs.push(nm);
     }
-    valid.push({
+    var importedConv = {
       id: id,
       title: (typeof c.title === 'string' && c.title) ? c.title.slice(0, 60) : '新对话',
       createdAt: (typeof c.createdAt === 'number') ? c.createdAt : Date.now(),
       updatedAt: (typeof c.updatedAt === 'number') ? c.updatedAt : Date.now(),
       messages: msgs
-    });
+    };
+    // JSON 往返必须保留区块压缩数据（含来源快照），否则导入后历史上下文被静默重置
+    if (c.ctxMemory && typeof c.ctxMemory === 'object' && Array.isArray(c.ctxMemory.blocks)){
+      importedConv.ctxMemory = {
+        blocks: c.ctxMemory.blocks.filter(function(b){ return b && typeof b === 'object' && typeof b.summary === 'string'; }),
+        updatedAt: (typeof c.ctxMemory.updatedAt === 'number') ? c.ctxMemory.updatedAt : 0
+      };
+    }
+    valid.push(importedConv);
     imported++;
   }
   if (!imported && !skipped) return { error: '文件中没有可导入的对话' };

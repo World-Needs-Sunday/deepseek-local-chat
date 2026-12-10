@@ -229,27 +229,34 @@ P.LoopGuard = function(opts){
 P.stallMsFor = function(stageId){
   return (stageId === 'draft' || stageId === 'integrate' || stageId === 'output') ? consts.STALL_MS_LONG : consts.STALL_MS_SHORT;
 };
-/* ---------- 思考截断续写 ---------- */
-// 判定是否需要续写：回答缺失/不完整 + 有思考 + 截断来源明确（API 上限或客户端循环/停滞）
+/* ---------- 思考/正文截断续写 ---------- */
+// 只由明确的截断信号触发；正文长度不能证明回答完整，无思考模式也可能被 max_tokens 截断
 P.shouldContinue = function(asst, streamReason){
   if (!asst || asst._continued) return false;
-  var content = String(asst.content || '').trim();
-  var reasoning = String(asst.reasoning || '').trim();
-  if (content.length >= 50) return false;          // 回答基本完整，不续写
-  if (!reasoning) return false;                     // 没有思考可续
   var maxTok = parseInt(state.settings.maxTokens, 10);
   var hitCap = !!(maxTok > 0 && asst.usage && typeof asst.usage.completion_tokens === 'number' && asst.usage.completion_tokens >= maxTok);
+  var finishCut = asst.finishReason === 'length';
   var clientCut = (streamReason === 'loop' || streamReason === 'stall');
-  return hitCap || clientCut;
+  return hitCap || finishCut || clientCut;
 };
-// 续写：换最便宜的 flash 并关闭思考，回传已生成的思考，直接输出最终结果（不设 max_tokens 保证完整）
-P.continueTruncated = async function(messages, reasoning, signal, trace){
+// 续写：换最便宜的 flash 并关闭思考；有正文时从断点续写，只有思考时直接生成最终结果
+P.continueTruncated = async function(messages, asst, signal, trace){
   var t0 = Date.now();
-  var reas = String(reasoning || '');
+  var reas = String(asst && asst.reasoning || '');
+  var partial = String(asst && asst.content || '');
   if (reas.length > 30000) reas = reas.slice(-30000);   // 思考过长取尾部（开头已在思考折叠中保留）
   var msgs = messages.slice();
-  msgs.push({ role: 'assistant', content: '', reasoning_content: reas });
-  msgs.push({ role: 'user', content: '（续写）你的思考因长度限制被截断，请基于以上思考直接给出最终结果，不要重新思考，直接输出答案正文。' });
+  if (partial || reas){
+    var previous = { role: 'assistant', content: partial };
+    if (reas) previous.reasoning_content = reas;
+    msgs.push(previous);
+  }
+  var instruction = partial
+    ? '（续写）上一条回答因长度限制或连接停滞被截断。请从截断处继续输出剩余正文，不要重复已有内容，不要重新思考，不要解释续写过程。'
+    : (reas
+      ? '（续写）你的思考因长度限制或连接停滞被截断，请基于以上思考直接给出最终结果，不要重新思考，直接输出答案正文。'
+      : '（续写）上一次回答在生成正文前被截断，请根据原始问题直接输出完整答案正文，不要重新思考。');
+  msgs.push({ role: 'user', content: instruction });
   var body = { model: 'deepseek-flash', messages: msgs, stream: true, thinking: { type: 'disabled' } };
   var resp = await fetch(consts.API_BASE + '/chat/completions', {
     method:'POST',
@@ -263,8 +270,24 @@ P.continueTruncated = async function(messages, reasoning, signal, trace){
     throw new Error('续写请求失败：' + P.apiErrorMessage(resp.status, ej));
   }
   var out = await P.readStream(resp, { signal: signal, stallMs: consts.STALL_MS_LONG });
-  if (trace) trace.push({ t: t0, stage: 'continue', model: 'deepseek-flash', effort: 'off', usage: out.usage, ms: Date.now() - t0, ok: out.reason === 'ok', note: out.reason === 'ok' ? '' : '续写截断' });
+  var contCut = out.reason !== 'ok' || out.finishReason === 'length';
+  if (trace) trace.push({ t: t0, stage: 'continue', model: 'deepseek-flash', effort: 'off', usage: out.usage, ms: Date.now() - t0, ok: !contCut, note: contCut ? '续写截断' : '' });
   return out;
+};
+// 拼接续写，保留断点前的正文；续写本身仍被截断时明确提示，不静默丢掉后半段
+P.applyContinuation = function(asst, cont){
+  var previous = String(asst.content || '');
+  var addition = String(cont && cont.content || '');
+  if (addition.trim()){
+    asst.content = previous + addition;
+    if ((cont.reason && cont.reason !== 'ok') || cont.finishReason === 'length'){
+      asst.content += '\n\n> （续写仍被截断，已保留全部已生成内容；可调高上限后重试）';
+    }
+  } else {
+    asst.content = previous + (previous ? '\n\n' : '') + '> （续写失败，请调高上限后重试）';
+  }
+  if (cont && cont.usage) asst.usage = cont.usage;
+  return asst.content;
 };
 /* ---------- 流式响应读取（循环检测 + 停滞检测 + 兜底超时在 fetch 层） ----------
  * 返回 { content, reasoning, annotations, server_tool_calls, usage, reason }
@@ -273,16 +296,15 @@ P.continueTruncated = async function(messages, reasoning, signal, trace){
  */
 P.readStream = async function(resp, cfg, onDelta){
   cfg = cfg || {};
-  var out = { content:'', reasoning:'', annotations:null, server_tool_calls:null, usage:null, reason:'ok' };
+  var out = { content:'', reasoning:'', annotations:null, server_tool_calls:null, usage:null, reason:'ok', finishReason:null };
   var guard = new P.LoopGuard();
   var stallMs = cfg.stallMs || consts.STALL_MS_SHORT;
   var lastDataTs = Date.now();
-  var stallCtrl = new AbortController();
   var stallReason = null;
   function halt(reason){
     if (!stallReason){
       stallReason = reason;
-      try { stallCtrl.abort(); } catch(e){}
+      try { if (reader) reader.cancel(); } catch(e){}
     }
   }
   var timer = setInterval(function(){
@@ -292,6 +314,7 @@ P.readStream = async function(resp, cfg, onDelta){
   try { reader = resp.body.getReader(); } catch(e){ clearInterval(timer); return out; }
   var decoder = new TextDecoder();
   var buf = '';
+  var loopDetected = false;
   function onLine(line){
     line = line.replace(/\r$/,'');
     if (!line.startsWith('data:')) return;
@@ -299,13 +322,17 @@ P.readStream = async function(resp, cfg, onDelta){
     if (data === '[DONE]') return;
     var json;
     try { json = JSON.parse(data); } catch(e){ return; }
-    var delta = json.choices && json.choices[0] && json.choices[0].delta;
+    var choice = json.choices && json.choices[0];
+    var delta = choice && choice.delta;
+    if (choice && choice.finish_reason) out.finishReason = choice.finish_reason;
+    var guardDelta = '';
     if (delta){
-      if (typeof delta.content === 'string') out.content += delta.content;
-      if (typeof delta.reasoning_content === 'string') out.reasoning += delta.reasoning_content;
+      if (typeof delta.content === 'string'){ out.content += delta.content; guardDelta += delta.content; }
+      if (typeof delta.reasoning_content === 'string'){ out.reasoning += delta.reasoning_content; guardDelta += delta.reasoning_content; }
       if (delta.annotations) out.annotations = delta.annotations;
       if (delta.server_tool_calls) out.server_tool_calls = delta.server_tool_calls;
     }
+    if (guardDelta && guard.feed(guardDelta)) loopDetected = true;
     if (json.usage) out.usage = json.usage;
     lastDataTs = Date.now();
   }
@@ -319,7 +346,7 @@ P.readStream = async function(resp, cfg, onDelta){
         onLine(buf.slice(0, idx));
         buf = buf.slice(idx + 1);
       }
-      if (guard.feed(out.content + out.reasoning)){
+      if (loopDetected){
         halt('loop');
         try { reader.cancel(); } catch(e){}
         break;
@@ -337,6 +364,10 @@ P.readStream = async function(resp, cfg, onDelta){
       throw e;   // 真实网络中断
     }
   }
+  // EOF 时最后一条 SSE 可能没有换行符；先刷新解码器并消费残余，避免丢失正文或 finish_reason
+  buf += decoder.decode();
+  if (!loopDetected && buf.trim()) onLine(buf);
+  if (loopDetected && !stallReason) stallReason = 'loop';
   clearInterval(timer);
   if (stallReason && out.reason === 'ok') out.reason = stallReason;
   return out;
@@ -398,7 +429,7 @@ P.superStageCall = async function(messages, cfg){
         continue;
       }
       if (st.reason === 'ok' || st.reason === 'loop'){
-        data = { content: st.content, annotations: st.annotations, server_tool_calls: st.server_tool_calls, usage: st.usage, loopCut: st.reason === 'loop' };
+        data = { content: st.content, reasoning: st.reasoning, finishReason: st.finishReason, annotations: st.annotations, server_tool_calls: st.server_tool_calls, usage: st.usage, loopCut: st.reason === 'loop' };
         break;
       }
       // 停滞：重试一次（服务端可能瞬时卡住）
@@ -480,7 +511,7 @@ P.superStageCall = async function(messages, cfg){
   }
   P.circuitOk(stageId);
   tracePush(true, data.loopCut ? '循环截断（保留已生成内容）' : '', usage);
-  return { content: content, annotations: annotations, server_tool_calls: serverCalls, usage: usage, repaired: false, loopCut: !!data.loopCut };
+  return { content: content, reasoning: data.reasoning || '', finishReason: data.finishReason || null, annotations: annotations, server_tool_calls: serverCalls, usage: usage, repaired: false, loopCut: !!data.loopCut };
 };
 /* ---------- 流式接收（聊天输出，含循环/停滞检测） ----------
  * 返回 reason：'ok' | 'loop' | 'stall'；用户停止（AbortError）直接 reject
@@ -494,7 +525,7 @@ P.consumeStream = function(resp, asst, opts){
     var guard = opts.guard === false ? null : new P.LoopGuard();
     var stallMs = opts.stallMs || consts.STALL_MS_LONG;
     var lastDataTs = Date.now();
-    var stallReason = null, finished = false;
+    var stallReason = null, finished = false, doneReceived = false;
     var timer = setInterval(function(){
       if (!finished && Date.now() - lastDataTs > stallMs){
         stallReason = 'stall';
@@ -526,32 +557,44 @@ P.consumeStream = function(resp, asst, opts){
         }
         lastRenderTs = now;
         App.ui.updateLiveMsg(asst);
-        if (App.ui.nearBottom()) App.ui.scrollToBottom(false);
+        // 纯思考阶段思考区默认折叠，无需读写聊天区布局；正文开始后再保持跟随滚动
+        if (asst.content && App.ui.nearBottom()) App.ui.scrollToBottom(false);
       });
     }
     function onLine(line){
       line = line.replace(/\r$/,'');
       if (!line.startsWith('data:')) return;
       var data = line.slice(5).trim();
-      if (data === '[DONE]'){ settle(); resolve('ok'); return; }
+      if (data === '[DONE]'){ doneReceived = true; return; }
       var json;
       try { json = JSON.parse(data); } catch(e){ return; }
-      var delta = json.choices && json.choices[0] && json.choices[0].delta;
+      var choice = json.choices && json.choices[0];
+      var delta = choice && choice.delta;
+      if (choice && choice.finish_reason) asst.finishReason = choice.finish_reason;
+      var guardDelta = '';
       if (delta){
-        if (typeof delta.content === 'string') asst.content += delta.content;
-        if (typeof delta.reasoning_content === 'string') asst.reasoning += delta.reasoning_content;
+        if (typeof delta.content === 'string'){ asst.content += delta.content; guardDelta += delta.content; }
+        if (typeof delta.reasoning_content === 'string'){ asst.reasoning += delta.reasoning_content; guardDelta += delta.reasoning_content; }
         if (delta.server_tool_event) asst.searchEvents.push(delta.server_tool_event);
         if (delta.annotations) asst.annotations = delta.annotations;
         if (delta.server_tool_calls) asst.serverCalls = delta.server_tool_calls;
       }
       if (json.usage) asst.usage = json.usage;
       lastDataTs = Date.now();
-      if (guard && guard.feed(asst.content + asst.reasoning)) haltLoop();
+      // LoopGuard.feed 接收新增分片；不能重复喂入累计全文，否则长思考会产生平方级缓存与重复检测
+      if (guard && guardDelta && guard.feed(guardDelta)) haltLoop();
       scheduleRender();
     }
     function pump(){
       reader.read().then(function(r){
-        if (r.done){ settle(); resolve(stallReason || 'ok'); return; }
+        if (r.done){
+          // 某些服务最后一条事件不带换行；收尾时也要解析，否则末尾正文和 finish_reason 会丢失
+          buf += decoder.decode();
+          if (buf.trim()) onLine(buf);
+          settle();
+          resolve(stallReason || 'ok');
+          return;
+        }
         buf += decoder.decode(r.value, { stream:true });
         var idx;
         while ((idx = buf.indexOf('\n')) >= 0){
@@ -561,6 +604,11 @@ P.consumeStream = function(resp, asst, opts){
         if (stallReason){
           settle();
           resolve(stallReason);
+          return;
+        }
+        if (doneReceived){
+          settle();
+          resolve('ok');
           return;
         }
         pump();

@@ -91,7 +91,8 @@ U.renderMessages = function(){
           artsEl: inner.querySelector('.msg[data-id="'+m.id+'"] .super-arts'),
           flowEl: inner.querySelector('.msg[data-id="'+m.id+'"] .sp-flow'),
           headEl: inner.querySelector('.msg[data-id="'+m.id+'"] .super-head'),
-          contentEl: inner.querySelector('.msg[data-id="'+m.id+'"] .msg-content')
+          contentEl: inner.querySelector('.msg[data-id="'+m.id+'"] .msg-content'),
+          modelEl: inner.querySelector('.msg[data-id="'+m.id+'"] .m-model')
         };
         continue;
       }
@@ -102,7 +103,8 @@ U.renderMessages = function(){
         reasoningTitle: inner.querySelector('.msg[data-id="'+m.id+'"] .r-title'),
         reasoningIco: inner.querySelector('.msg[data-id="'+m.id+'"] .r-ico'),
         contentEl: inner.querySelector('.msg[data-id="'+m.id+'"] .msg-content'),
-        statusEl: inner.querySelector('.msg[data-id="'+m.id+'"] .search-status')
+        statusEl: inner.querySelector('.msg[data-id="'+m.id+'"] .search-status'),
+        modelEl: inner.querySelector('.msg[data-id="'+m.id+'"] .m-model')
       };
     }
   }
@@ -142,10 +144,10 @@ U.messageHTML = function(m){
     var reasoningHTML = '';
     if (m.reasoning || m.status === 'streaming'){
       var thinking = m.status === 'streaming';
-      reasoningHTML = '<div class="reasoning'+(thinking?' open':'')+'">'
+      reasoningHTML = '<div class="reasoning">'
         + '<button class="reasoning-head" type="button">'
         + '<svg class="r-ico'+(thinking?'':' done')+'" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5" stroke-dasharray="9.5 9.5"/></svg>'
-        + '<span class="r-title">'+(thinking ? '正在思考……' : (m._continued ? '思考过程（部分，因达到上限被截断）' : '思考过程'))+'</span>'
+        + '<span class="r-title">'+(thinking ? '正在思考……' : (m._continued ? '思考过程（截断前内容）' : '思考过程'))+'</span>'
         + '<span class="r-more"><svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M3 6l5 5 5-5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>'
         + '</button>'
         + '<div class="reasoning-body">'+C.escapeHtml(m.reasoning||'')+'</div>'
@@ -246,22 +248,30 @@ U.updateLiveMsg = function(m){
           el._streamLen = m.content.length;
         }
       } else {
-        // 流结束：一次性完整渲染（markdown/KaTeX/高亮），并收尾思考区与状态区
+        // 流结束：一次性完整渲染（markdown/KaTeX/高亮）
         el._streamLen = m.content.length;
         el.contentEl.className = 'msg-content md';
         el.contentEl.innerHTML = App.md.renderMarkdown(m.content);
-        if (el.reasoningWrap) el.reasoningWrap.classList.remove('open');
-        if (el.reasoningTitle) el.reasoningTitle.textContent = m._continued ? '思考过程（部分，因达到上限被截断）' : '思考过程';
-        if (el.reasoningIco) el.reasoningIco.classList.add('done');
-        if (el.statusEl) el.statusEl.style.display = 'none';
       }
-    } else {
+    } else if (m.status === 'streaming'){
       el.contentEl.className = 'msg-content';
       // typing 占位只在首次建立，避免每帧重建打断 CSS 动画
       if (!el._typing){ el.contentEl.innerHTML = '<span class="typing"><i></i><i></i><i></i></span>'; el._typing = true; }
+    } else {
+      // 只有思考、没有正文时也要正常收尾，不能永久保留“正在输入”占位
+      el._typing = false;
+      el._streamLen = 0;
+      el.contentEl.className = 'msg-content';
+      el.contentEl.innerHTML = '';
     }
   }
-  if (el.reasoningWrap && m.reasoning && m.status === 'streaming') el.reasoningWrap.classList.add('open');
+  if (m.status !== 'streaming'){
+    if (el.modelEl) el.modelEl.textContent = (consts.MODEL_LABEL[m.model] || m.model || '') + (m._continued ? ' → Flash 续写' : '');
+    if (el.reasoningWrap) el.reasoningWrap.classList.remove('open');
+    if (el.reasoningTitle) el.reasoningTitle.textContent = m._continued ? '思考过程（截断前内容）' : '思考过程';
+    if (el.reasoningIco) el.reasoningIco.classList.add('done');
+    if (el.statusEl) el.statusEl.style.display = 'none';
+  }
   if (el.statusEl && m.status === 'streaming'){
     el.statusEl.style.display = '';
     var last = m.searchEvents[m.searchEvents.length-1];
@@ -348,6 +358,7 @@ U.clearConv = function(){
   if (!c) return;
   if (state.streaming && state.activeAbort) state.activeAbort.abort();
   c.messages = [];
+  App.ctx.clearMemory(c);
   c.title = '新对话';
   c.updatedAt = Date.now();
   App.storage.saveConvs();
@@ -362,6 +373,7 @@ U.withdrawMessage = function(id){
   if (idx < 0) return;
   if (state.streaming && state.activeAbort) state.activeAbort.abort();
   c.messages = c.messages.slice(0, idx);
+  App.ctx.pruneMemory(c);
   if (!c.messages.length) c.title = '新对话';
   c.updatedAt = Date.now();
   App.storage.saveConvs();

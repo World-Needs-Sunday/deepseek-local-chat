@@ -60,6 +60,23 @@ X.migrate = function(conv){
   delete mem.coveredThrough;   // 旧游标字段废弃（增量游标由块血统推导）
   return mem;
 };
+// 清空上下文必须同时清空摘要，避免旧内容进入后续新对话
+X.clearMemory = function(conv){
+  delete conv.ctxMemory;
+  delete conv.ctxDigest;
+};
+// 撤回消息后，删除任何覆盖到已撤回原文的块；血统仍完整的历史块继续复用
+X.pruneMemory = function(conv){
+  if (!conv.messages.length){ X.clearMemory(conv); return; }
+  if (conv.ctxDigest){ X.clearMemory(conv); return; }
+  var mem = X.migrate(conv), remaining = {};
+  conv.messages.forEach(function(m){ remaining[m.id] = 1; });
+  mem.blocks = mem.blocks.filter(function(b){
+    var ids = (b.effectiveMessageIds && b.effectiveMessageIds.length) ? b.effectiveMessageIds : (b.directMessageIds || []);
+    return ids.every(function(id){ return remaining[id]; });
+  });
+  mem.updatedAt = Date.now();
+};
 // 下一个块编号（b1、b2…，兼容旧编号续排）
 X.nextBlockId = function(mem){
   var max = 0;
@@ -83,13 +100,15 @@ X._newBlock = function(mem, f){
     createdAt: Date.now()
   };
   if (f.sourceIds && f.sourceIds.length){
-    var eff = {};
+    var eff = {}, sourceBlocks = [];
     mem.blocks.forEach(function(x){
       if (f.sourceIds.indexOf(x.blockId) >= 0){
+        sourceBlocks.push(x);   // 保留不可变来源快照；来源从活动清单移除后仍可下钻
         (x.effectiveMessageIds || []).forEach(function(id){ eff[id] = 1; });
       }
     });
     b.effectiveMessageIds = Object.keys(eff);
+    if (sourceBlocks.length) b.sourceBlocks = sourceBlocks;
   }
   mem.blocks.push(b);
   return b;
@@ -206,9 +225,8 @@ X.compressRanges = async function(conv, ranges, signal){
       { role:'user', content: C.truncText(input, 40000) }
     ], { model:'deepseek-flash', noThinking:true, json:true, stageId:'acp', signal:App.api.combineSignal(signal, consts.CTX_COMPRESS_TIMEOUT_MS), stallMs:consts.STALL_MS_SHORT, applyMaxTokens:false, maxAttempts:1 });
     var out = X.parseBlocks(res.content);
-    if (!out || !out.length) throw new Error('压缩输出解析失败');
-    var n = Math.min(out.length, ranges.length);
-    for (var i = 0; i < n; i++){
+    if (!out || out.length !== ranges.length) throw new Error('压缩输出块数与候选段不一致');
+    for (var i = 0; i < ranges.length; i++){
       X._newBlock(mem, {
         topic: out[i].topic, summary: out[i].summary,
         msgIds: ranges[i].msgs.map(function(m){ return m.id; })
@@ -230,16 +248,24 @@ X.compressRanges = async function(conv, ranges, signal){
 /* ---------- 三层折叠（sync-blocks：T1→T2→T3） ---------- */
 // tier-1 超限 → 折叠最旧一批为 tier-2；tier-2 超限 → 折叠为 tier-3
 X.mergeBlocks = async function(conv, signal){
-  var mem = X.migrate(conv);
-  var t1 = mem.blocks.filter(function(b){ return b.tier === 1; });
-  if (t1.length > consts.CTX_T1_MAX){
-    return await X._foldTier(conv, t1.slice(0, consts.CTX_FOLD_BATCH), signal);
+  var mem = X.migrate(conv), folded = false;
+  // 同一次整理可连续处理 T1、T2，避免 T1 折叠后 T2 已超限却要再等下一轮压缩
+  while (true){
+    var t1 = mem.blocks.filter(function(b){ return b.tier === 1; });
+    if (t1.length > consts.CTX_T1_MAX){
+      if (!await X._foldTier(conv, t1.slice(0, consts.CTX_FOLD_BATCH), signal)) break;
+      folded = true;
+      continue;
+    }
+    var t2 = mem.blocks.filter(function(b){ return b.tier === 2; });
+    if (t2.length > consts.CTX_T2_MAX){
+      if (!await X._foldTier(conv, t2.slice(0, consts.CTX_FOLD_BATCH), signal)) break;
+      folded = true;
+      continue;
+    }
+    break;
   }
-  var t2 = mem.blocks.filter(function(b){ return b.tier === 2; });
-  if (t2.length > consts.CTX_T2_MAX){
-    return await X._foldTier(conv, t2.slice(0, consts.CTX_FOLD_BATCH), signal);
-  }
-  return false;
+  return folded;
 };
 // 把一批块折叠为一个更高层块（摘要的摘要），保留血统；失败保留现状
 X._foldTier = async function(conv, sources, signal){
@@ -257,18 +283,13 @@ X._foldTier = async function(conv, sources, signal){
     if (!summary) return false;
     var mem = X.migrate(conv);
     var sourceIds = sources.map(function(b){ return b.blockId; });
-    var newId = X.nextBlockId(mem);
-    mem.blocks = mem.blocks.filter(function(b){ return sourceIds.indexOf(b.blockId) < 0; });
-    mem.blocks.push({
-      blockId: newId,
+    var merged = X._newBlock(mem, {
       tier: sources[0].tier + 1,
       topic: String((o && o.topic) || '').slice(0, 40),
       summary: summary,
-      directMessageIds: [],
-      directBlockIds: sourceIds,
-      effectiveMessageIds: X._effOf(sources),
-      createdAt: Date.now()
+      sourceIds: sourceIds
     });
+    mem.blocks = mem.blocks.filter(function(b){ return b === merged || sourceIds.indexOf(b.blockId) < 0; });
     mem.updatedAt = Date.now();
     App.storage.saveConvs();
     return true;
@@ -276,12 +297,21 @@ X._foldTier = async function(conv, sources, signal){
     return false;
   }
 };
-X._effOf = function(blocks){
-  var eff = {};
-  blocks.forEach(function(b){
-    (b.effectiveMessageIds || []).forEach(function(id){ eff[id] = 1; });
-  });
-  return Object.keys(eff);
+// 手动块间折叠：同层、至少 2 块；T3 已是最高层，不再向上折叠
+X.foldBlocks = async function(conv, blockIds, signal){
+  if (X._busy || !Array.isArray(blockIds)) return false;
+  var mem = X.migrate(conv), wanted = {};
+  blockIds.forEach(function(id){ wanted[id] = 1; });
+  var sources = mem.blocks.filter(function(b){ return wanted[b.blockId]; });
+  if (sources.length < 2 || sources.length !== Object.keys(wanted).length) return false;
+  var tier = sources[0].tier;
+  if (tier >= 3 || sources.some(function(b){ return b.tier !== tier; })) return false;
+  X._busy = true;
+  try {
+    return await X._foldTier(conv, sources, signal);
+  } finally {
+    X._busy = false;
+  }
 };
 
 /* ---------- 每轮管线（发送前入口：growth-gate → 自动压缩） ---------- */
@@ -322,7 +352,8 @@ X.blockMessages = function(conv, blockId){
   conv.ctxMemory.blocks.forEach(function(x){ if (x.blockId === blockId) b = x; });
   if (!b) return null;
   var ids = {};
-  (b.directMessageIds || []).forEach(function(id){ ids[id] = 1; });
+  var msgIds = (b.effectiveMessageIds && b.effectiveMessageIds.length) ? b.effectiveMessageIds : (b.directMessageIds || []);
+  msgIds.forEach(function(id){ ids[id] = 1; });
   return { block: b, messages: conv.messages.filter(function(m){ return ids[m.id]; }) };
 };
 // 块列表按 tier 分组排序（供面板）

@@ -261,9 +261,13 @@ input,select,textarea{font-family:inherit;font-size:14px;color:var(--text)}
 /* 搜索与区块清单 */
 .acp-search-input{width:100%;box-sizing:border-box;font-size:13px;padding:8px 12px;border:1px solid var(--border2);border-radius:8px;margin:14px 0 4px;outline:none;background:#fff}
 .acp-search-input:focus{border-color:var(--accent)}
+.acp-block-actions{display:flex;align-items:center;gap:8px;margin:10px 0 4px}
+.acp-block-actions span{font-size:11.5px;color:var(--text2)}
 .acp-tier-title{font-size:13px;font-weight:600;margin:14px 0 8px;color:var(--text)}
 .acp-block{border:1px solid var(--border);border-radius:8px;margin-bottom:8px;background:#fafbfc;overflow:hidden}
 .acp-block-head{display:flex;align-items:center;gap:8px;padding:9px 12px;cursor:pointer}
+.acp-block-check{flex-shrink:0;margin:0;cursor:pointer}
+.acp-block-check:disabled{cursor:default;opacity:.35}
 .acp-block-head:hover{background:#f2f4f8}
 .acp-block-id{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:var(--accent);background:#eef1ff;border-radius:4px;padding:1px 6px;flex-shrink:0}
 .acp-block-topic{font-weight:600;font-size:13px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

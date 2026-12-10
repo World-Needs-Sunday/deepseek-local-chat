@@ -58,6 +58,13 @@ P.bind = function(){
   });
   var body = C.$('tools-body');
   if (body) body.addEventListener('click', function(e){
+    // 手动折叠选中的同层区块
+    if (e.target.closest('[data-fold]')){
+      P.foldSelected();
+      return;
+    }
+    // 勾选框只负责选择，不同时触发展开/收起
+    if (e.target.closest('.acp-block-check')) return;
     // 区块展开/收起（点击头部）
     var head = e.target.closest('.acp-block-head');
     if (head){
@@ -136,8 +143,11 @@ App.tools.register({
     } else {
       html += '<div class="acp-line">暂无未压缩的窗口外消息。</div>';
     }
-    // 搜索 + 区块清单
+    // 搜索 + 块间折叠 + 区块清单
     html += '<input id="tools-search" class="acp-search-input" placeholder="搜索区块摘要…">';
+    if (info.blocks.length >= 2){
+      html += '<div class="acp-block-actions"><button class="acp-mini-btn" data-fold>折叠选中块</button><span>选择同一层级的至少 2 个块</span></div>';
+    }
     html += '<div id="acp-list">' + P.blockListHtml(conv, '') + '</div>';
     container.innerHTML = html;
   }
@@ -149,6 +159,10 @@ P.blockListHtml = function(conv, q){
   var html = '', lastTier = 0;
   for (var i = 0; i < blocks.length; i++){
     var b = blocks[i];
+    var sourceBlocks = Array.isArray(b.sourceBlocks) ? b.sourceBlocks : [];
+    if (!sourceBlocks.length && b.directBlockIds && b.directBlockIds.length){
+      sourceBlocks = conv.ctxMemory.blocks.filter(function(x){ return b.directBlockIds.indexOf(x.blockId) >= 0; });
+    }
     if (b.tier !== lastTier){
       html += '<div class="acp-tier-title">' + names[b.tier] + '（' + blocks.filter(function(x){ return x.tier === b.tier; }).length + '）</div>';
       lastTier = b.tier;
@@ -157,6 +171,7 @@ P.blockListHtml = function(conv, q){
     var rngTxt = rng ? '第 ' + rng.from + (rng.to > rng.from ? '~' + rng.to : '') + ' 轮' : '';
     html += '<div class="acp-block" data-block="' + b.blockId + '">'
       + '<div class="acp-block-head">'
+      + '<input type="checkbox" class="acp-block-check" data-block-check="' + b.blockId + '" title="选择用于折叠"' + (b.tier >= 3 ? ' disabled' : '') + '>'
       + '<span class="acp-block-id">' + b.blockId + '</span>'
       + '<span class="acp-block-topic">' + C.escapeHtml(b.topic || '（无主题）') + '</span>'
       + '<span class="acp-block-range">' + rngTxt + '</span>'
@@ -164,21 +179,19 @@ P.blockListHtml = function(conv, q){
       + '<div class="acp-block-body">'
       + '<div class="acp-block-sum">' + C.escapeHtml(b.summary) + '</div>'
       + '<div class="acp-block-ops">';
-    if (b.directMessageIds && b.directMessageIds.length){
+    if (b.effectiveMessageIds && b.effectiveMessageIds.length){
       html += '<button class="acp-mini-btn" data-orig="' + b.blockId + '">查看原文</button>';
     }
-    if (b.directBlockIds && b.directBlockIds.length){
-      html += '<button class="acp-mini-btn" data-src="' + b.blockId + '">来源块（' + b.directBlockIds.length + '）</button>';
+    if (sourceBlocks.length){
+      html += '<button class="acp-mini-btn" data-src="' + b.blockId + '">来源块（' + sourceBlocks.length + '）</button>';
     }
     html += '</div>';
-    if (b.directBlockIds && b.directBlockIds.length){
-      html += '<div class="acp-src-body">' + b.directBlockIds.map(function(id){
-        var sb = null;
-        conv.ctxMemory.blocks.forEach(function(x){ if (x.blockId === id) sb = x; });
-        return sb ? '<div class="acp-src-item"><b>' + id + '</b> ' + C.escapeHtml(sb.topic || '') + '<div class="acp-src-sum">' + C.escapeHtml(sb.summary) + '</div></div>' : '';
+    if (sourceBlocks.length){
+      html += '<div class="acp-src-body">' + sourceBlocks.map(function(sb){
+        return '<div class="acp-src-item"><b>' + sb.blockId + '</b> ' + C.escapeHtml(sb.topic || '') + '<div class="acp-src-sum">' + C.escapeHtml(sb.summary) + '</div></div>';
       }).join('') + '</div>';
     }
-    if (b.directMessageIds && b.directMessageIds.length){
+    if (b.effectiveMessageIds && b.effectiveMessageIds.length){
       html += '<div class="acp-orig-body"></div>';
     }
     html += '</div></div>';
@@ -204,11 +217,35 @@ P.compressSelected = async function(){
       ranges.push(info.candidates[parseInt(checks[i].getAttribute('data-seg'), 10)]);
     }
   }
-  if (!ranges.length){ return; }
+  if (!ranges.length){ if (App.ui && App.ui.toast) App.ui.toast('请先选择要压缩的范围'); return; }
   var btn = document.querySelector('[data-compress]');
   if (btn){ btn.disabled = true; btn.textContent = '压缩中…'; }
   var ok = await App.ctx.compressRanges(conv, ranges, null);
-  if (ok && App.ui && App.ui.toast) App.ui.toast('已生成 ' + ranges.length + ' 个区块');
+  if (App.ui && App.ui.toast) App.ui.toast(ok ? '已生成 ' + ranges.length + ' 个区块' : '压缩失败，请检查网络后重试');
+  if (App.ui && App.ui.updateToolsBadge) App.ui.updateToolsBadge();
+  P.refresh();
+};
+// 手动块间折叠：面板先给出明确校验反馈，数据层再次校验防竞态
+P.foldSelected = async function(){
+  var conv = App.storage.currentConv();
+  if (!conv) return;
+  var checks = document.querySelectorAll('.acp-block-check');
+  var ids = [];
+  for (var i = 0; i < checks.length; i++){
+    if (checks[i].checked) ids.push(checks[i].getAttribute('data-block-check'));
+  }
+  if (ids.length < 2){ if (App.ui && App.ui.toast) App.ui.toast('请至少选择 2 个同层区块'); return; }
+  var selected = App.ctx.sortedBlocks(conv).filter(function(b){ return ids.indexOf(b.blockId) >= 0; });
+  var tier = selected.length && selected[0].tier;
+  if (selected.length !== ids.length || selected.some(function(b){ return b.tier !== tier; })){
+    if (App.ui && App.ui.toast) App.ui.toast('只能选择同一层级的区块');
+    return;
+  }
+  if (tier >= 3){ if (App.ui && App.ui.toast) App.ui.toast('T3 已是最高层，无需继续折叠'); return; }
+  var btn = document.querySelector('[data-fold]');
+  if (btn){ btn.disabled = true; btn.textContent = '折叠中…'; }
+  var ok = await App.ctx.foldBlocks(conv, ids, null);
+  if (App.ui && App.ui.toast) App.ui.toast(ok ? '已折叠为 T' + (tier + 1) + ' 区块' : '折叠失败，请检查网络后重试');
   if (App.ui && App.ui.updateToolsBadge) App.ui.updateToolsBadge();
   P.refresh();
 };

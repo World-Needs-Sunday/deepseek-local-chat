@@ -113,17 +113,15 @@ H.sendMessage = async function(){
       }
       var streamReason = await App.api.consumeStream(resp, asst);
       if (App.api.shouldContinue(asst, streamReason)){
-        // 思考被截断（API 上限或循环/停滞）：换 Flash 关思考，基于已有思考直接输出结果
+        // API finish_reason=length 或客户端循环/停滞：保留断点，换 Flash 关思考续写一次
         asst._continued = true;
         try {
-          App.ui.toast('思考达到上限，已自动换用 Flash 直接生成结果');
-          var cont = await App.api.continueTruncated(apiMessages, asst.reasoning, ctrl.signal, null);
-          var contText = String(cont.content || '').trim();
-          asst.content = contText || '> （续写失败，请调高上限后重试）';
-          asst.usage = cont.usage;
+          App.ui.toast('检测到输出截断，已自动换用 Flash 续写');
+          var cont = await App.api.continueTruncated(apiMessages, asst, ctrl.signal, null);
+          App.api.applyContinuation(asst, cont);
         } catch(e){
           if (e && e.name === 'AbortError') throw e;   // 用户在续写中点了停止
-          asst.content = '> （续写失败，请调高上限后重试）';
+          App.api.applyContinuation(asst, null);
         }
       } else if (streamReason === 'loop' || streamReason === 'stall'){
         asst.content += '\n\n> （检测到' + (streamReason === 'loop' ? '无意义重复输出' : '响应停滞') + '，已保留已生成内容并提前停止）';
